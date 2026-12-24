@@ -49,6 +49,68 @@ pub(super) fn is_valid_plaintext_peer_port_response(
         )
 }
 
+/// Produce a non-sensitive structural summary of a rejected unencrypted SDK
+/// data payload (never logs raw payload bytes, keys, or peer identifiers).
+pub(super) fn describe_rejected_sdk_payload(
+    kind: DataKind,
+    payload: &[u8],
+    expected_sdk_id: u32,
+) -> String {
+    if kind != DataKind::Sdk {
+        return format!("len={}", payload.len());
+    }
+    match ChannelControl::decode(payload) {
+        Ok(ChannelControl {
+            kind: ctrl_kind,
+            body:
+                ChannelBody::PeerPortRequest {
+                    version, full, key, ..
+                },
+        }) => format!(
+            "len={} ctrl_kind={ctrl_kind} body=PeerPortRequest(v={version}, has_full={}, key_len={})",
+            payload.len(),
+            full != 0,
+            key.len()
+        ),
+        Ok(ChannelControl {
+            kind: ctrl_kind,
+            body:
+                ChannelBody::PeerPortResponse {
+                    request_id,
+                    port,
+                    version,
+                    ..
+                },
+        }) => format!(
+            "len={} ctrl_kind={ctrl_kind} body=PeerPortResponse(v={version}, id_match={}, port_nonzero={})",
+            payload.len(),
+            request_id == expected_sdk_id as u64,
+            port != 0
+        ),
+        Ok(ChannelControl {
+            kind: ctrl_kind,
+            body: ChannelBody::Unknown(raw),
+        }) => format!(
+            "len={} ctrl_kind={ctrl_kind} body=Unknown(raw_len={})",
+            payload.len(),
+            raw.len()
+        ),
+        Err(_) => {
+            if payload.len() >= 4 {
+                format!(
+                    "len={} body=NonControl(hdr0={}, hdr2={}, hdr3={})",
+                    payload.len(),
+                    payload[0],
+                    payload[2],
+                    payload[3]
+                )
+            } else {
+                format!("len={} body=Short", payload.len())
+            }
+        }
+    }
+}
+
 impl PhysicalActor {
     pub(super) async fn receive_data(&mut self, frame: DataFrame, physical_id: u8) -> Result<()> {
         tracing::debug!(
@@ -132,15 +194,18 @@ impl PhysicalActor {
                 );
                 frame.payload.clone()
             } else {
+                let summary =
+                    describe_rejected_sdk_payload(frame.kind, &frame.payload, candidate.sdk_id);
                 tracing::warn!(
                     target: "session",
-                    "[session] rejected unencrypted or pre-auth data frame slot={} kind={:?} full={} service={} encrypted={} auth_complete={}",
+                    "[session] rejected unencrypted or pre-auth data frame slot={} kind={:?} full={} service={} encrypted={} auth_complete={} outgoing={} {summary}",
                     frame.slot,
                     frame.kind,
                     full,
                     candidate.service,
                     frame.encrypted,
-                    candidate.auth.complete()
+                    candidate.auth.complete(),
+                    candidate.outgoing,
                 );
                 continue;
             };
@@ -469,7 +534,10 @@ impl PhysicalActor {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_valid_plaintext_peer_port_response, should_accept_data_frame};
+    use super::{
+        describe_rejected_sdk_payload, is_valid_plaintext_peer_port_response,
+        should_accept_data_frame,
+    };
     use crate::protocol::messages::{
         data::{DataFrame, DataKind},
         sdk::ChannelControl,
@@ -565,5 +633,24 @@ mod tests {
             "com.miui.mishare.connectivity:miLyraShareTransfer",
             1234,
         ));
+    }
+
+    #[test]
+    fn describe_rejected_sdk_payload_omits_secrets_and_summarizes_type() {
+        let req_payload = ChannelControl::peer_port_request(42, 777, vec![0xAB; 32]).encode();
+        let req_desc = describe_rejected_sdk_payload(DataKind::Sdk, &req_payload, 42);
+        assert!(req_desc.contains("PeerPortRequest(v=1, has_full=true, key_len=32)"));
+        assert!(!req_desc.contains("ab"));
+        assert!(!req_desc.contains("AB"));
+        assert!(!req_desc.contains("777"));
+
+        let resp_payload = ChannelControl::peer_port_response(1234, 5678, 59593).encode();
+        let resp_desc = describe_rejected_sdk_payload(DataKind::Sdk, &resp_payload, 1234);
+        assert!(resp_desc.contains("PeerPortResponse(v=1, id_match=true, port_nonzero=true)"));
+        assert!(!resp_desc.contains("59593"));
+        assert!(!resp_desc.contains("5678"));
+
+        let short_desc = describe_rejected_sdk_payload(DataKind::Sdk, &[1, 2], 0);
+        assert_eq!(short_desc, "len=2 body=Short");
     }
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.4.2 (2026-12-24)
+
+**修复 Linux 发布包启动即 GTK panic（Issue #19）· 补充未加密入站 SDK 帧无敏感结构化诊断日志（Issue #20）**
+
+### 跨平台与诊断修复
+- **Linux 托盘切换至 `ksni` 纯 D-Bus 后端（Issue #19，`Cargo.toml`、`Cargo.lock`）**：将 `tray-icon` 改为 `default-features = false, features = ["ksni"]`，移除默认 `libappindicator` / GTK3 后端依赖，彻底解决 Linux 下 `--daemon` 与 GUI 启动即报 `GTK has not been initialized` panic 的问题。
+- **补充未加密/pre-auth 数据帧脱敏结构摘要（Issue #20，`crates/core/src/session/actor/data.rs`）**：在 `rejected unencrypted or pre-auth data frame` 告警日志中新增 `outgoing` 与 `describe_rejected_sdk_payload()` 输出（仅记录帧长度、`ctrl_kind` 与 `ChannelBody` 结构类型/`key_len`/`id_match`/`port_nonzero`，**绝不输出原始字节、密钥或对端标识**），用于安全定位部分机型（如 REDMI K90 Ultra）在入站通道发送 `encrypted=false` `Sdk` 帧的具体类型，避免盲目放宽解密门禁。
+
+### 测试补充
+- 新增 `session::actor::data::tests::describe_rejected_sdk_payload_omits_secrets_and_summarizes_type` 单测。
+
+---
+
 ## v2.4.1 (2026-12-24)
 
 **修复 Wi-Fi 直连升级协商早退回旧 LAN 导致发送失败（Issue #18）· 优化防火墙直连子网规则 · 合入 PR #12 弹窗层级与子进程复用改进**
