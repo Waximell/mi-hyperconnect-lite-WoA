@@ -7,6 +7,12 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      release:
+        description: '发布 GitHub Release'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -14,6 +20,8 @@ permissions:
 jobs:
   build:
     runs-on: windows-11-arm
+    outputs:
+      tag: ${{ steps.release_tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -51,8 +59,22 @@ jobs:
         shell: pwsh
         run: cargo build --release --target aarch64-pc-windows-msvc
 
+      - name: Resolve release tag
+        id: release_tag
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            $tag = "v$version"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $tag"
+
       - name: Verify binary version matches tag
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
         shell: pwsh
         run: |
           $exe = Resolve-Path "target/aarch64-pc-windows-msvc/release/mi-hyperconnect.exe"
@@ -76,10 +98,10 @@ jobs:
           $proc.Dispose()
           Write-Host "binary --version: $versionOut (exit=$exitCode)"
           if ($exitCode -ne 0) { throw "mi-hyperconnect --version failed: $versionErr" }
-          $tagVersion = "${{ github.ref_name }}".TrimStart('v')
+          $tagVersion = "${{ steps.release_tag.outputs.tag }}".TrimStart('v')
           $reported = $versionOut -replace '^mi-hyperconnect\s+', ''
           if ($reported -cne $tagVersion) {
-            throw "Tag v$tagVersion does not match binary version '$reported' (workspace Cargo.toml version)"
+            throw "Tag ${{ steps.release_tag.outputs.tag }} does not match binary version '$reported' (workspace Cargo.toml version)"
           }
 
       - name: Package artifact
@@ -96,7 +118,7 @@ jobs:
 
   release:
     needs: [build]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -117,8 +139,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(needs.build.outputs.tag, '-') }}
           files: |
             release-assets/*.zip
             release-assets/SHA256SUMS.txt
