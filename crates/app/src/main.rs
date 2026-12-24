@@ -303,27 +303,58 @@ fn open_gui(
     if let Some([x, y]) = valid_pos {
         viewport = viewport.with_position([x, y]);
     }
-    let options = eframe::NativeOptions {
+    let renderers = [eframe::Renderer::Wgpu, eframe::Renderer::Glow];
+    let mut last_error = String::new();
+    for renderer in renderers {
+        let options = native_options_for(renderer, viewport.clone());
+        let config = config.clone();
+        let initial_send_files = initial_send_files.clone();
+        let result = eframe::run_native(
+            title,
+            options,
+            Box::new(move |cc| {
+                Ok(Box::new(MiApp::new(
+                    cc,
+                    config,
+                    initial_screen,
+                    preview_step,
+                    initial_send_files,
+                    send_mode,
+                )))
+            }),
+        );
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                tracing::warn!("GUI renderer {renderer} failed: {err}");
+                last_error = err.to_string();
+                if renderer == eframe::Renderer::Wgpu {
+                    tracing::info!("retrying GUI with OpenGL (glow) fallback");
+                }
+            }
+        }
+    }
+    Err(anyhow::anyhow!("eframe error: {last_error}"))
+}
+
+/// Builds eframe options for the requested renderer. The Direct3D 12 (wgpu)
+/// attempt is pinned to the DX12 backend so the OpenGL fallback only kicks in
+/// when DX12 adapter/surface creation actually fails.
+fn native_options_for(
+    renderer: eframe::Renderer,
+    viewport: egui::ViewportBuilder,
+) -> eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
+        renderer,
         ..Default::default()
     };
-
-    eframe::run_native(
-        title,
-        options,
-        Box::new(move |cc| {
-            Ok(Box::new(MiApp::new(
-                cc,
-                config,
-                initial_screen,
-                preview_step,
-                initial_send_files,
-                send_mode,
-            )))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
-    Ok(())
+    if renderer == eframe::Renderer::Wgpu {
+        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+        setup.instance_descriptor.backends = wgpu::Backends::DX12;
+        options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(setup);
+    }
+    options
 }
 
 fn open_update_gui(
@@ -346,24 +377,36 @@ fn open_update_gui(
             height: ih,
         })
         .with_title(title);
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-    eframe::run_native(
-        title,
-        options,
-        Box::new(move |cc| {
-            Ok(Box::new(ui::UpdateWindowApp::new(
-                cc,
-                config,
-                info,
-                preview_mode,
-            )))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe update window error: {e}"))?;
-    Ok(())
+    let renderers = [eframe::Renderer::Wgpu, eframe::Renderer::Glow];
+    let mut last_error = String::new();
+    for renderer in renderers {
+        let options = native_options_for(renderer, viewport.clone());
+        let config = config.clone();
+        let info = info.clone();
+        let result = eframe::run_native(
+            title,
+            options,
+            Box::new(move |cc| {
+                Ok(Box::new(ui::UpdateWindowApp::new(
+                    cc,
+                    config,
+                    info,
+                    preview_mode,
+                )))
+            }),
+        );
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                tracing::warn!("GUI renderer {renderer} failed: {err}");
+                last_error = err.to_string();
+                if renderer == eframe::Renderer::Wgpu {
+                    tracing::info!("retrying update window with OpenGL (glow) fallback");
+                }
+            }
+        }
+    }
+    Err(anyhow::anyhow!("eframe update window error: {last_error}"))
 }
 
 /// True lightweight background host (~22 MB RAM):
