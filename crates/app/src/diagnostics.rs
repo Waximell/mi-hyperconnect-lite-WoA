@@ -1108,7 +1108,7 @@ pub fn analyze_log_text(
             evidence: ev_36018,
             cause: "对端在认证完成后 5~36ms 内主动关闭了 pcmanager:miLyraShareTransfer（错误码 36018）。在 HyperOS 上常见于：电脑端未通过 PhysicalSync 声明 WifiCapabilities（v2.2.x 已自动检测本机 Wi-Fi 网卡并支持原生 P2P 接入）、电脑无可用 Wi-Fi 网卡/无线开关被关闭，或原版后台服务冲突。".into(),
             suggestion: format!(
-                "1) 确认已升级至最新版本（当前 v{}）并确认本机存在可用 Wi-Fi 网卡且无线开关已开启（若仅插有线以太网且无 Wi-Fi 网卡，部分 HyperOS 机型因未检测到 Wi-Fi 直连能力会立即返回 36018；有 Wi-Fi 时无需断开有线网，软件会自动临时接入手机 5GHz SoftAP 并自动恢复原 Wi-Fi）；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
+                "1) 确认已升级至最新版本（当前 v{}）并确认本机存在可用 Wi-Fi 网卡且无线开关已开启（若仅插有线以太网且无 Wi-Fi 网卡，部分 HyperOS 机型因未检测到 Wi-Fi 直连能力可能会立即返回 36018；有 Wi-Fi 时无需断开有线网，软件会自动临时接入手机 5GHz SoftAP 并自动恢复原 Wi-Fi）；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
                 env!("CARGO_PKG_VERSION")
             ),
         });
@@ -1256,6 +1256,8 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
     for (role, max_bytes, backup_bytes) in [
         ("daemon", MAX_READ_BYTES, 128 * 1024),
         ("ui", 128 * 1024, 64 * 1024),
+        ("ui-send", 128 * 1024, 64 * 1024),
+        ("ui-update", 128 * 1024, 64 * 1024),
         ("cli", 128 * 1024, 64 * 1024),
     ] {
         let (role_text, role_size, existed) =
@@ -1499,14 +1501,57 @@ fn detect_official_services() -> Option<Vec<String>> {
     (!found.is_empty()).then_some(found)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn parse_firewall_inbound_allow_rule(netsh_output: &str) -> bool {
+    // Parse each rule block so disabled, outbound, or Block rules never count
+    // as an active inbound Allow rule (L-01).
+    let mut matches_app = false;
+    let mut enabled = false;
+    let mut inbound = false;
+    let mut allow = false;
+    let flush = |m: bool, e: bool, i: bool, a: bool| m && e && i && a;
+
+    for raw in netsh_output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            if flush(matches_app, enabled, inbound, allow) {
+                return true;
+            }
+            matches_app = false;
+            enabled = false;
+            inbound = false;
+            allow = false;
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("rule name:") || line.starts_with("规则名称:") {
+            if flush(matches_app, enabled, inbound, allow) {
+                return true;
+            }
+            matches_app = lower.contains("mi-hyperconnect") || lower.contains("mihyperconnect");
+            enabled = false;
+            inbound = false;
+            allow = false;
+        } else if lower.contains("mi-hyperconnect.exe") {
+            matches_app = true;
+        } else if lower.starts_with("enabled:") || line.starts_with("已启用:") {
+            enabled = lower.contains("yes") || line.contains('是');
+        } else if lower.starts_with("direction:") || line.starts_with("方向:") {
+            inbound = lower.ends_with("in") || line.ends_with('入') || line.contains("入站");
+        } else if lower.starts_with("action:") || line.starts_with("操作:") {
+            allow = lower.contains("allow") || line.contains("允许");
+        }
+    }
+    flush(matches_app, enabled, inbound, allow)
+}
+
 #[cfg(target_os = "windows")]
 fn has_windows_firewall_rule() -> Option<bool> {
     let stdout = run_hidden_cmd(
         "netsh.exe",
         &["advfirewall", "firewall", "show", "rule", "name=all"],
     )?;
-    let lower = stdout.to_ascii_lowercase();
-    Some(lower.contains("mi-hyperconnect") || lower.contains("mihyperconnect"))
+    Some(parse_firewall_inbound_allow_rule(&stdout))
 }
 
 /// Synthetic preview report used by `--preview-step 4` so screenshots never leak personal logs.
@@ -2021,5 +2066,29 @@ mod tests {
         assert!(size > 0);
         assert!(labeled.contains("[ui] INFO hello\n"), "got:\n{labeled}");
         assert!(labeled.contains("[ui] WARN oops\n"), "got:\n{labeled}");
+    }
+
+    #[test]
+    fn parse_firewall_inbound_allow_rule_checks_block_fields() {
+        let disabled_or_block = "\
+Rule Name:                            MiHyperConnectLite-Rust-TCP
+Enabled:                              No
+Direction:                            In
+Action:                               Allow
+
+Rule Name:                            MiHyperConnectLite-Rust-UDP
+Enabled:                              Yes
+Direction:                            In
+Action:                               Block
+";
+        assert!(!parse_firewall_inbound_allow_rule(disabled_or_block));
+
+        let valid_in_allow = "\
+Rule Name:                            MiHyperConnectLite-Rust-TCP
+Enabled:                              Yes
+Direction:                            In
+Action:                               Allow
+";
+        assert!(parse_firewall_inbound_allow_rule(valid_in_allow));
     }
 }

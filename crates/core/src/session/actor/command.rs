@@ -417,6 +417,7 @@ impl PhysicalActor {
             };
             if !force && !connection.closing {
                 connection.closing = true;
+                connection.closing_since = Some(Instant::now());
                 if let Some(channel) = &connection.channel {
                     channel.notify_closed("channel closing".into());
                 }

@@ -92,24 +92,13 @@ fn drain_pending_into_kcp(
     (drained, false)
 }
 
-fn is_transient_udp_send_error(err: &io::Error) -> bool {
+pub(crate) fn is_transient_udp_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::WouldBlock
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::HostUnreachable
             | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::AddrNotAvailable
-            | io::ErrorKind::Interrupted
-    ) || matches!(err.raw_os_error(), Some(10049..=10051))
-}
-
-fn is_transient_udp_recv_error(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::WouldBlock
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::HostUnreachable
             | io::ErrorKind::AddrNotAvailable
             | io::ErrorKind::Interrupted
     ) || matches!(err.raw_os_error(), Some(10049..=10051 | 10065))
@@ -381,7 +370,7 @@ impl Link for LanLink {
                     Ok(_) => {
                         self.transient_send_errors.store(0, Ordering::Relaxed);
                     }
-                    Err(err) if is_transient_udp_send_error(&err) => {
+                    Err(err) if is_transient_udp_error(&err) => {
                         let count = self.transient_send_errors.fetch_add(1, Ordering::Relaxed) + 1;
                         if count == 1 || count.is_multiple_of(100) {
                             tracing::warn!(
@@ -436,7 +425,7 @@ impl Link for LanLink {
                             n
                         }
                         Ok(None) => continue,
-                        Err(err) if is_transient_udp_recv_error(&err) => {
+                        Err(err) if is_transient_udp_error(&err) => {
                             let count =
                                 self.transient_recv_errors.fetch_add(1, Ordering::Relaxed) + 1;
                             if count == 1 || count.is_multiple_of(100) {
@@ -577,5 +566,24 @@ mod tests {
             .expect("close must wake blocked recv")
             .expect("recv task must not panic");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn transient_udp_error_covers_enetunreach_and_winsock_codes() {
+        assert!(is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "ENETUNREACH",
+        )));
+        assert!(is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::HostUnreachable,
+            "EHOSTUNREACH",
+        )));
+        for code in [10049, 10050, 10051, 10065] {
+            assert!(is_transient_udp_error(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied",
+        )));
     }
 }

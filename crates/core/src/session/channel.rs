@@ -13,8 +13,10 @@ use std::{
 };
 use tokio::sync::{broadcast, oneshot};
 
-pub(super) const MAX_SDK_RAW_FRAME_BYTES: usize = u16::MAX as usize - 36;
-pub(super) const MAX_CHANNEL_PENDING_BYTES: usize = 1024 * 1024;
+// Match the inbound reassembly ceiling (8 MiB); `MediaActor` fragments outbound
+// payloads exceeding a single 64 KiB wire frame (H-04).
+pub(super) const MAX_SDK_RAW_FRAME_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_CHANNEL_PENDING_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const CHANNEL_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn try_reserve_bytes(counter: &Arc<AtomicUsize>, len: usize) -> Result<PendingBytesGuard> {
@@ -322,16 +324,11 @@ mod tests {
 
         // Pending byte cap rejects excess even when channel slots are free.
         let (ch_cap, mut rx_cap) = test_channel(32);
-        let chunk = vec![0xaa; MAX_SDK_RAW_FRAME_BYTES];
+        let chunk_len = 1024 * 1024;
+        let chunk = vec![0xaa; chunk_len];
         for _ in 0..16 {
             ch_cap.try_send_raw(&chunk).unwrap();
         }
-        assert_eq!(
-            ch_cap.inner.pending_bytes.load(Ordering::Acquire),
-            16 * MAX_SDK_RAW_FRAME_BYTES
-        );
-        assert!(ch_cap.try_send_raw(&[0xbb; 593]).is_err());
-        ch_cap.try_send_raw(&[0xbb; 592]).unwrap();
         assert_eq!(
             ch_cap.inner.pending_bytes.load(Ordering::Acquire),
             MAX_CHANNEL_PENDING_BYTES

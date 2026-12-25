@@ -677,6 +677,33 @@ async fn receive_express_task(
             }
             receiver.file.sync_all().await?;
             drop(receiver);
+            // Verify manifest SHA-256 before publishing when provided (M-15).
+            if !info.hash.trim().is_empty() {
+                let expected = info.hash.trim().to_ascii_lowercase();
+                let check_path = temporary.clone();
+                let actual = tokio::task::spawn_blocking(move || -> Result<String> {
+                    use sha2::{Digest, Sha256};
+                    use std::io::Read as _;
+                    let mut file = std::fs::File::open(&check_path)?;
+                    let mut hasher = Sha256::new();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let n = file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    Ok(hex::encode(hasher.finalize()))
+                })
+                .await
+                .context("SHA-256 verification task panicked")??;
+                ensure!(
+                    actual == expected,
+                    "received file SHA-256 mismatch for {}: expected {expected}, got {actual}",
+                    info.name
+                );
+            }
             Ok::<(), anyhow::Error>(())
         }
         .await;

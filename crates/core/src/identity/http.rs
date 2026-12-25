@@ -49,6 +49,15 @@ pub(super) fn trusted_redirect_policy() -> reqwest::redirect::Policy {
 /// connection simply fails. A proxy value reqwest cannot parse is ignored
 /// rather than blocking login — direct connection is the fallback.
 fn apply_system_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    // Match `updater.rs` proxy priority (M-28): let explicit `*_PROXY`
+    // environment variables take precedence over the Windows registry proxy.
+    if std::env::var_os("HTTPS_PROXY").is_some()
+        || std::env::var_os("https_proxy").is_some()
+        || std::env::var_os("ALL_PROXY").is_some()
+        || std::env::var_os("all_proxy").is_some()
+    {
+        return builder;
+    }
     apply_proxy_url(builder, crate::common::windows_system_proxy().as_deref())
 }
 

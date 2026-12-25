@@ -92,6 +92,13 @@ pub fn server_info(sdk_id: u32) -> Vec<u8> {
 
 /// Encrypt one SDK media payload.
 pub fn encrypt(key: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+    encrypt_fragment(key, plain, 0, 1)
+}
+
+/// Encrypt one SDK media fragment matching [`fragment`]'s 8-byte header.
+/// Single-frame payloads keep `[0, 0, 0, 1]`; multi-frame payloads carry
+/// big-endian `(index, count)` in header bytes `4..8`.
+pub fn encrypt_fragment(key: &[u8], plain: &[u8], index: u16, count: u16) -> Result<Vec<u8>> {
     let encrypted = crate::aes_encrypt(key, plain)?;
     ensure!(
         encrypted.len() + 8 <= u16::MAX as usize,
@@ -100,7 +107,12 @@ pub fn encrypt(key: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     let mut out = BytesMut::with_capacity(8 + encrypted.len());
     out.put_slice(&[0x82, 0x58]);
     out.put_u16((encrypted.len() + 8) as u16);
-    out.put_slice(&[0, 0, 0, 1]);
+    if count <= 1 {
+        out.put_slice(&[0, 0, 0, 1]);
+    } else {
+        out.put_u16(index);
+        out.put_u16(count);
+    }
     out.put_slice(&encrypted);
     Ok(out.to_vec())
 }

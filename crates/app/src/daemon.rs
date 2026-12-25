@@ -91,22 +91,100 @@ pub type PeerConfirmOfferFn = Arc<
         + 'static,
 >;
 
+pub enum IpcOutMsg {
+    Cmd(DaemonCommand),
+    Flush(mpsc::Sender<()>),
+}
+
 pub struct DaemonHandle {
     pub tx: tmpsc::Sender<DaemonCommand>,
     pub rx: mpsc::Receiver<DaemonEvent>,
     pub is_remote_ipc: bool,
     pub shutdown_flushed: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+    pub ipc_out_tx: Option<tmpsc::Sender<IpcOutMsg>>,
 }
 
 impl DaemonHandle {
-    /// Sends `DaemonCommand::Shutdown` and waits up to `timeout` for the IPC writer thread
-    /// to flush it onto the socket so closing the GUI process never drops the exit command.
+    /// Enqueue a command with bounded retry so critical settings/window/start/exit
+    /// commands are never silently dropped when the bounded channel is full (H-05).
+    pub fn send_reliable(&self, cmd: DaemonCommand, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        if let Some(ref out_tx) = self.ipc_out_tx {
+            let mut pending = IpcOutMsg::Cmd(cmd);
+            loop {
+                match out_tx.try_send(pending) {
+                    Ok(()) => return true,
+                    Err(tmpsc::error::TrySendError::Closed(_)) => return false,
+                    Err(tmpsc::error::TrySendError::Full(returned)) => {
+                        if Instant::now() >= deadline {
+                            tracing::warn!("timed out enqueueing reliable IPC command");
+                            return false;
+                        }
+                        pending = returned;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+        let mut pending = cmd;
+        loop {
+            match self.tx.try_send(pending) {
+                Ok(()) => return true,
+                Err(tmpsc::error::TrySendError::Closed(_)) => return false,
+                Err(tmpsc::error::TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        tracing::warn!("timed out enqueueing IPC command");
+                        return false;
+                    }
+                    pending = returned;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// Sends `DaemonCommand::Shutdown` (retrying briefly if the bounded queue is
+    /// momentarily full) and waits up to `timeout` for the IPC writer thread to
+    /// flush it onto the socket so closing the GUI process never drops the exit command (H-05).
     pub fn send_shutdown_and_flush(&self, timeout: Duration) {
-        let _ = self.tx.try_send(DaemonCommand::Shutdown);
+        if !self.send_reliable(DaemonCommand::Shutdown, timeout) {
+            tracing::warn!("DaemonCommand::Shutdown was not enqueued before timeout");
+            return;
+        }
         if let Some(ref flushed) = self.shutdown_flushed {
             let (lock, cvar) = &**flushed;
             let guard = lock_unpoisoned(lock);
             let _ = cvar.wait_timeout_while(guard, timeout, |done| !*done);
+        }
+    }
+
+    /// Enqueue a FIFO `Flush` barrier on the IPC writer channel and wait until
+    /// the writer confirms every preceding reliable command has been serialized,
+    /// written, and flushed to the socket (H-05).
+    pub fn flush_pending_before_exit(&self, timeout: Duration) {
+        let Some(ref out_tx) = self.ipc_out_tx else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let mut pending = IpcOutMsg::Flush(ack_tx);
+        loop {
+            match out_tx.try_send(pending) {
+                Ok(()) => break,
+                Err(tmpsc::error::TrySendError::Closed(_)) => return,
+                Err(tmpsc::error::TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        tracing::warn!("timed out enqueueing IPC flush barrier before exit");
+                        return;
+                    }
+                    pending = returned;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if ack_rx.recv_timeout(remaining).is_err() {
+            tracing::warn!("timed out waiting for IPC flush acknowledgement before exit");
         }
     }
 }
@@ -162,20 +240,30 @@ struct SharedClipboardState {
     last_img_hash: Arc<AtomicU64>,
     last_seq: Arc<AtomicU32>,
     in_flight_writes: Arc<AtomicUsize>,
+    write_gen: Arc<AtomicU64>,
+    // Serializes clipboard watcher (check -> read -> send -> commit) with
+    // inbound OS clipboard writes (check -> write -> commit) so the two can
+    // never interleave across `.await` points (M-11).
+    clip_op_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(not(windows))]
     baseline_pending: Arc<AtomicBool>,
 }
 
-struct InFlightWriteGuard(Arc<AtomicUsize>);
+struct InFlightWriteGuard {
+    counter: Arc<AtomicUsize>,
+    write_gen: Arc<AtomicU64>,
+}
 impl InFlightWriteGuard {
-    fn new(counter: Arc<AtomicUsize>) -> Self {
+    fn new(counter: Arc<AtomicUsize>, write_gen: Arc<AtomicU64>) -> Self {
+        write_gen.fetch_add(1, Ordering::AcqRel);
         counter.fetch_add(1, Ordering::AcqRel);
-        Self(counter)
+        Self { counter, write_gen }
     }
 }
 impl Drop for InFlightWriteGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.write_gen.fetch_add(1, Ordering::AcqRel);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -817,6 +905,18 @@ fn emit_send_terminal(
     })));
 }
 
+fn build_mdns_advertisement(
+    acc: &Account,
+    device_name: &str,
+) -> mi_core::discovery::MdnsAdvertisement {
+    mi_core::discovery::MdnsAdvertisement {
+        instance_id: format!("mihc-{}", acc.short_id()),
+        device_name: device_name.to_owned(),
+        device_type: acc.device_type,
+        port: mi_core::discovery::DEFAULT_ADVERTISE_PORT,
+    }
+}
+
 async fn connect_with_p2p(
     acc: &Account,
     mut ep: DeviceEndpoint,
@@ -880,6 +980,8 @@ impl SharedClipboardState {
             // contents are never broadcast on startup or first connect.
             last_seq: Arc::new(AtomicU32::new(current_os_clipboard_seq())),
             in_flight_writes: Arc::new(AtomicUsize::new(0)),
+            write_gen: Arc::new(AtomicU64::new(0)),
+            clip_op_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(not(windows))]
             baseline_pending: Arc::new(AtomicBool::new(true)),
         }
@@ -1263,15 +1365,22 @@ where
                                 // returned so daemon memory can be refreshed
                                 // after the save.
                                 let fallback = latest.update_source;
-                                let disk = read_disk_config();
-                                let latest =
-                                    merge_disk_config_fields(latest, disk.as_ref(), fallback);
-                                let merged_fields = (
+                                let mut merged_fields = (
                                     latest.update_source,
                                     latest.send_success_count,
                                     latest.star_prompt_dismissed,
                                 );
-                                let res = latest.save();
+                                let res = latest
+                                    .save_merging_disk_fields(|mem, disk| {
+                                        merge_disk_config_fields(mem, disk, fallback)
+                                    })
+                                    .map(|merged| {
+                                        merged_fields = (
+                                            merged.update_source,
+                                            merged.send_success_count,
+                                            merged.star_prompt_dismissed,
+                                        );
+                                    });
                                 if do_autostart {
                                     mi_core::warn_on_err!(
                                         crate::autostart::set_enabled(latest.auto_start),
@@ -1340,6 +1449,22 @@ where
                 let mut active_account: Option<(AccountRecord, Account)> = None;
                 let mut account_epoch: u64 = 1;
                 let account_epoch_shared = Arc::new(AtomicU64::new(account_epoch));
+                // Monotonic generation bumped on every StartQrLogin, CancelQrLogin,
+                // Logout, and QR commit so profile fetches and concurrent refreshes
+                // can never collide with an unrelated epoch bump (H-02).
+                let mut qr_generation: u64 = 1;
+                let qr_generation_shared = Arc::new(AtomicU64::new(qr_generation));
+                struct LoginCommitGate {
+                    epoch: u64,
+                    qr_gen: u64,
+                    pending: std::collections::VecDeque<(u64, u64, AccountRecord, Account)>,
+                }
+                let login_gate = Arc::new(Mutex::new(LoginCommitGate {
+                    epoch: account_epoch,
+                    qr_gen: qr_generation,
+                    pending: std::collections::VecDeque::new(),
+                }));
+                let login_notify = Arc::new(tokio::sync::Notify::new());
                 let mut sessions: BTreeMap<PeerKey, ConnectedPeer> = BTreeMap::new();
                 let mut connecting: BTreeSet<PeerKey> = BTreeSet::new();
                 let mut active_connect_aborts: BTreeMap<PeerKey, tokio::task::AbortHandle> =
@@ -1380,6 +1505,14 @@ where
                 let mut reconnect_tick = tokio::time::interval(Duration::from_secs(2));
                 reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+                // Recover any interrupted `.<id>.bak.<uuid>` account swaps BEFORE
+                // `store.load_active()` runs so a crash mid-swap recovers on the
+                // very first startup (M-19).
+                let _ = tokio::task::spawn_blocking(
+                    mi_core::identity::account::recover_interrupted_swaps,
+                )
+                .await;
+
                 // Load saved account if present.
                 match store.load_active().await {
                     Ok(Some((rec, acc))) => {
@@ -1418,6 +1551,11 @@ where
                                 }
                             }
                         });
+                        let dev_name_adv = lock_unpoisoned(&cfg).device_name.clone();
+                        mdns_watcher.set_advertisement(Some(build_mdns_advertisement(
+                            &acc,
+                            &dev_name_adv,
+                        )));
                         active_account = Some((rec, acc));
                     }
                     Ok(None) => emit(DaemonEvent::AccountUpdated(None)),
@@ -1427,8 +1565,9 @@ where
                     }
                 }
 
-                let (login_done_tx, mut login_done_rx) =
-                    tmpsc::channel::<(u64, AccountRecord, Account)>(4);
+                let pop_pending_login = |gate: &Arc<Mutex<LoginCommitGate>>| {
+                    lock_unpoisoned(gate).pending.pop_front()
+                };
 
                 let broadcast_devices =
                     |map: &BTreeMap<String, DeviceEndpoint>, emit_fn: &dyn Fn(DaemonEvent)| {
@@ -1619,60 +1758,77 @@ where
                                 }
                             }
                         }
-                        Some((qr_epoch, rec, acc)) = login_done_rx.recv() => {
-                            if qr_epoch != account_epoch {
-                                tracing::info!("ignoring stale QR login completion from prior epoch");
-                                continue;
-                            }
-                            account_epoch = account_epoch.wrapping_add(1);
-                            account_epoch_shared.store(account_epoch, Ordering::Release);
-                            for (_, h) in std::mem::take(&mut active_connect_aborts) {
-                                h.abort();
-                            }
-                            let mut aborted_sends = 0usize;
-                            for h in active_send_aborts.drain(..) {
-                                h.abort();
-                                aborted_sends += 1;
-                            }
-                            if aborted_sends > 0 {
-                                emit_send_terminal(
-                                    &emit,
-                                    &cfg,
-                                    "发送",
-                                    "已中止",
-                                    "账号已切换，发送已中止",
-                                    false,
-                                );
-                            }
-                            let old_keys: Vec<PeerKey> = sessions.keys().copied().collect();
-                            for k in old_keys {
-                                if let Some(peer) = sessions.remove(&k) {
-                                    let s = peer.abort_workers();
-                                    tokio::spawn(async move { let _ = s.close().await; });
+                        _ = login_notify.notified() => {
+                            while let Some((qr_epoch, _done_qr_gen, rec, acc)) = pop_pending_login(&login_gate) {
+                                // `complete_login_guarded` already verified `qr_gen` under
+                                // `login_gate` before writing to disk. Only `Logout` (which
+                                // increments `account_epoch` and clears `gate.pending`)
+                                // invalidates an already-committed login; accepting it even
+                                // if a newer `StartQrLogin`/`CancelQrLogin` followed keeps
+                                // disk and memory 100% consistent without ever calling
+                                // `store.remove(id)` (H-02, R-01).
+                                if qr_epoch != account_epoch {
+                                    tracing::info!(
+                                        "ignoring QR login completion invalidated by Logout"
+                                    );
+                                    continue;
                                 }
-                            }
-                            lock_unpoisoned(&cb_state.peers).clear();
-                            *lock_unpoisoned(&cb_state.last_text) = String::new();
-                            cb_state.last_img_hash.store(0, Ordering::Release);
-                            cb_state.reset_baseline();
-                            connecting.clear();
-                            emit(DaemonEvent::AccountUpdated(Some(rec.clone())));
-                            emit(DaemonEvent::QrStatus("登录成功，设备证书已签发。".into()));
-                            emit(DaemonEvent::Log(format!(
-                                "账号已登录：{} ({})",
-                                rec.display_name(),
-                                acc.short_id()
-                            )));
-                            active_account = Some((rec, acc.clone()));
-                            connect_backoff.clear();
-                            mdns_watcher.refresh();
-                            if service_running {
-                                let unique: BTreeMap<PeerKey, DeviceEndpoint> = devices_by_instance
-                                    .values()
-                                    .map(|e| ((e.ip, e.port), e.clone()))
-                                    .collect();
-                                for ep in unique.into_values() {
-                                    schedule_connect(account_epoch, ep, &acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, false);
+                                account_epoch = account_epoch.wrapping_add(1);
+                                account_epoch_shared.store(account_epoch, Ordering::Release);
+                                lock_unpoisoned(&login_gate).epoch = account_epoch;
+                                for (_, h) in std::mem::take(&mut active_connect_aborts) {
+                                    h.abort();
+                                }
+                                let mut aborted_sends = 0usize;
+                                for h in active_send_aborts.drain(..) {
+                                    h.abort();
+                                    aborted_sends += 1;
+                                }
+                                if aborted_sends > 0 {
+                                    emit_send_terminal(
+                                        &emit,
+                                        &cfg,
+                                        "发送",
+                                        "已中止",
+                                        "账号已切换，发送已中止",
+                                        false,
+                                    );
+                                }
+                                let old_keys: Vec<PeerKey> = sessions.keys().copied().collect();
+                                for k in old_keys {
+                                    if let Some(peer) = sessions.remove(&k) {
+                                        let s = peer.abort_workers();
+                                        tokio::spawn(async move { let _ = s.close().await; });
+                                    }
+                                }
+                                lock_unpoisoned(&cb_state.peers).clear();
+                                *lock_unpoisoned(&cb_state.last_text) = String::new();
+                                cb_state.last_img_hash.store(0, Ordering::Release);
+                                cb_state.reset_baseline();
+                                connecting.clear();
+                                emit(DaemonEvent::AccountUpdated(Some(rec.clone())));
+                                emit(DaemonEvent::QrStatus("登录成功，设备证书已签发。".into()));
+                                emit(DaemonEvent::Log(format!(
+                                    "账号已登录：{} ({})",
+                                    rec.display_name(),
+                                    acc.short_id()
+                                )));
+                                let dev_name_adv = lock_unpoisoned(&cfg).device_name.clone();
+                                mdns_watcher.set_advertisement(Some(build_mdns_advertisement(
+                                    &acc,
+                                    &dev_name_adv,
+                                )));
+                                active_account = Some((rec, acc.clone()));
+                                connect_backoff.clear();
+                                mdns_watcher.refresh();
+                                if service_running {
+                                    let unique: BTreeMap<PeerKey, DeviceEndpoint> = devices_by_instance
+                                        .values()
+                                        .map(|e| ((e.ip, e.port), e.clone()))
+                                        .collect();
+                                    for ep in unique.into_values() {
+                                        schedule_connect(account_epoch, ep, &acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, false);
+                                    }
                                 }
                             }
                         }
@@ -1894,11 +2050,18 @@ where
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }
-                                    let qr_epoch = account_epoch;
-                                    let epoch_check_q = account_epoch_shared.clone();
+                                    let (qr_epoch, my_qr_gen) = {
+                                        let mut gate = lock_unpoisoned(&login_gate);
+                                        qr_generation = qr_generation.wrapping_add(1);
+                                        gate.qr_gen = qr_generation;
+                                        qr_generation_shared.store(qr_generation, Ordering::Release);
+                                        (gate.epoch, gate.qr_gen)
+                                    };
+                                    let gen_check_q = qr_generation_shared.clone();
+                                    let gate_q = login_gate.clone();
+                                    let notify_q = login_notify.clone();
                                     let emit_q = emit.clone();
                                     let store_q = store.clone();
-                                    let done_tx = login_done_tx.clone();
                                     qr_abort = Some(tokio::spawn(async move {
                                         emit_q(DaemonEvent::QrStatus("正在向小米账号服务申请二维码…".into()));
                                         let mut staging = match store_q.new_staging_guard() {
@@ -1920,40 +2083,51 @@ where
                                         match qr.wait().await {
                                             Ok(creds) => {
                                                 emit_q(DaemonEvent::QrStatus("已扫码，正在签发本机设备证书…".into()));
-                                                let epoch_for_commit = epoch_check_q.clone();
                                                 match store_q
-                                                    .complete_login_if(
+                                                    .complete_login_guarded(
                                                         staging.path(),
                                                         &creds,
                                                         DeviceProfile::Pc,
-                                                        || epoch_for_commit.load(Ordering::Acquire) == qr_epoch,
+                                                        &gate_q,
+                                                        |g| g.epoch == qr_epoch && g.qr_gen == my_qr_gen,
+                                                        |g, rec, acc| {
+                                                            g.pending.push_back((
+                                                                qr_epoch,
+                                                                my_qr_gen,
+                                                                rec.clone(),
+                                                                acc.clone(),
+                                                            ));
+                                                            notify_q.notify_one();
+                                                        },
                                                     )
                                                     .await
                                                 {
-                                                    Ok(Some((mut rec, acc))) => {
+                                                    Ok(Some((rec, _acc))) => {
                                                         staging.disarm();
-                                                        if epoch_check_q.load(Ordering::Acquire) != qr_epoch {
-                                                            return;
-                                                        }
-                                                        if let Ok(profile) = fetch_user_profile(&rec.user_id, &paths::icons_cache_dir()).await {
-                                                            if epoch_check_q.load(Ordering::Acquire) != qr_epoch {
-                                                                return;
+                                                        let profile_emit = emit_q.clone();
+                                                        let profile_store = store_q.clone();
+                                                        let profile_gen = gen_check_q.clone();
+                                                        tokio::spawn(async move {
+                                                            if let Ok(profile) = fetch_user_profile(&rec.user_id, &paths::icons_cache_dir()).await
+                                                                && profile_gen.load(Ordering::Acquire) == my_qr_gen
+                                                            {
+                                                                mi_core::warn_on_err!(
+                                                                    profile_store.update_profile(&rec.id, profile.nickname.clone(), profile.avatar_path.clone()),
+                                                                    "保存扫码账号资料失败"
+                                                                );
+                                                                if profile_gen.load(Ordering::Acquire) != my_qr_gen {
+                                                                    return;
+                                                                }
+                                                                let mut updated = rec;
+                                                                if !profile.nickname.is_empty() {
+                                                                    updated.label = profile.nickname;
+                                                                }
+                                                                if profile.avatar_path.is_some() {
+                                                                    updated.avatar_path = profile.avatar_path;
+                                                                }
+                                                                profile_emit(DaemonEvent::AccountUpdated(Some(updated)));
                                                             }
-                                                            mi_core::warn_on_err!(
-                                                                store_q.update_profile(&rec.id, profile.nickname.clone(), profile.avatar_path.clone()),
-                                                                "保存扫码账号资料失败"
-                                                            );
-                                                            if !profile.nickname.is_empty() {
-                                                                rec.label = profile.nickname;
-                                                            }
-                                                            if profile.avatar_path.is_some() {
-                                                                rec.avatar_path = profile.avatar_path;
-                                                            }
-                                                        }
-                                                        if epoch_check_q.load(Ordering::Acquire) != qr_epoch {
-                                                            return;
-                                                        }
-                                                        let _ = done_tx.send((qr_epoch, rec, acc)).await;
+                                                        });
                                                     }
                                                     Ok(None) => {
                                                         tracing::info!(
@@ -1968,14 +2142,28 @@ where
                                     }));
                                 }
                                 DaemonCommand::CancelQrLogin => {
+                                    {
+                                        let mut gate = lock_unpoisoned(&login_gate);
+                                        qr_generation = qr_generation.wrapping_add(1);
+                                        gate.qr_gen = qr_generation;
+                                        qr_generation_shared.store(qr_generation, Ordering::Release);
+                                    }
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }
                                     emit(DaemonEvent::QrStatus("已取消扫码登录。".into()));
                                 }
                                 DaemonCommand::Logout => {
-                                    account_epoch = account_epoch.wrapping_add(1);
-                                    account_epoch_shared.store(account_epoch, Ordering::Release);
+                                    {
+                                        let mut gate = lock_unpoisoned(&login_gate);
+                                        account_epoch = account_epoch.wrapping_add(1);
+                                        qr_generation = qr_generation.wrapping_add(1);
+                                        gate.epoch = account_epoch;
+                                        gate.qr_gen = qr_generation;
+                                        gate.pending.clear();
+                                        account_epoch_shared.store(account_epoch, Ordering::Release);
+                                        qr_generation_shared.store(qr_generation, Ordering::Release);
+                                    }
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }
@@ -2010,6 +2198,7 @@ where
                                     cb_state.reset_baseline();
                                     connecting.clear();
                                     connect_backoff.clear();
+                                    mdns_watcher.set_advertisement(None);
                                     // Remove the account that would auto-online
                                     // on next startup: normally the in-memory
                                     // active account, but if loading it failed
@@ -2023,28 +2212,36 @@ where
                                     let mut index_ok = true;
                                     let mut remove_ok = true;
                                     let mut dir_removed = true;
-                                    let logout_id = match active_account.take() {
-                                        Some((rec, _)) => Some(rec.id),
-                                        None => match store.active_id() {
-                                            Ok(id) => id,
-                                            Err(err) => {
-                                                index_ok = false;
-                                                tracing::warn!(
-                                                    "退出登录时读取本机账号索引失败: {err:#}"
-                                                );
-                                                None
+                                    let mut logout_ids: Vec<String> = Vec::new();
+                                    if let Some((rec, _)) = active_account.take() {
+                                        logout_ids.push(rec.id);
+                                    }
+                                    match store.active_id() {
+                                        Ok(Some(disk_id)) => {
+                                            if !logout_ids.contains(&disk_id) {
+                                                logout_ids.push(disk_id);
                                             }
-                                        },
-                                    };
-                                    if let Some(id) = logout_id {
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            index_ok = false;
+                                            tracing::warn!(
+                                                "退出登录时读取本机账号索引失败: {err:#}"
+                                            );
+                                        }
+                                    }
+                                    for id in logout_ids {
                                         if let Err(err) = store.remove(&id) {
                                             remove_ok = false;
                                             tracing::warn!("删除本机账号凭证失败: {err:#}");
                                         }
-                                        dir_removed = store
+                                        let removed_here = store
                                             .account_dir(&id)
                                             .map(|dir| !dir.exists())
                                             .unwrap_or(false);
+                                        if !removed_here {
+                                            dir_removed = false;
+                                        }
                                     }
                                     // Confirm no residual account will
                                     // auto-online: after logout the index must
@@ -2491,6 +2688,11 @@ where
                                         cb_state.reset_baseline();
                                     }
                                     if let Some((prev_name, next_name)) = device_name_change {
+                                        if let Some((_, acc)) = &active_account {
+                                            mdns_watcher.set_advertisement(Some(
+                                                build_mdns_advertisement(acc, &next_name),
+                                            ));
+                                        }
                                         tracing::info!(
                                             "本机设备名称已更新：{prev_name} -> {next_name}；触发设备刷新（已连接会话不断开，新名称将在下次连接或重新发现时生效）"
                                         );
@@ -2565,6 +2767,7 @@ where
                                     for h in active_send_aborts.drain(..) {
                                         h.abort();
                                     }
+                                    mdns_watcher.shutdown();
                                     let keys: Vec<PeerKey> = sessions.keys().copied().collect();
                                     for key in keys {
                                         if let Some(peer) = sessions.remove(&key) {
@@ -2597,6 +2800,7 @@ where
         rx: evt_rx,
         is_remote_ipc: false,
         shutdown_flushed: None,
+        ipc_out_tx: None,
     }
 }
 
@@ -2898,6 +3102,7 @@ where
                                 break;
                             }
                             if let Some(text) = content.text {
+                                let _clip_op = cb_state.clip_op_lock.lock().await;
                                 if epoch_cb.load(Ordering::Acquire) != peer_epoch {
                                     break;
                                 }
@@ -2908,7 +3113,10 @@ where
                                 let text_for_cb = text.clone();
                                 let epoch_cb_w = epoch_cb.clone();
                                 let cfg_w = cfg.clone();
-                                let _in_flight = InFlightWriteGuard::new(cb_state.in_flight_writes.clone());
+                                let _in_flight = InFlightWriteGuard::new(
+                                    cb_state.in_flight_writes.clone(),
+                                    cb_state.write_gen.clone(),
+                                );
                                 let write_outcome = tokio::task::spawn_blocking(move || {
                                     let mut attempt = 0u8;
                                     loop {
@@ -3020,6 +3228,7 @@ where
                                 let Some((w, h, raw, digest, byte_len)) = decoded else {
                                     continue;
                                 };
+                                let _clip_op = cb_state.clip_op_lock.lock().await;
                                 if cb_state.last_img_hash.load(Ordering::Acquire) == digest {
                                     continue;
                                 }
@@ -3032,7 +3241,10 @@ where
                                 }
                                 let epoch_cb_w = epoch_cb.clone();
                                 let cfg_w = cfg.clone();
-                                let _in_flight = InFlightWriteGuard::new(cb_state.in_flight_writes.clone());
+                                let _in_flight = InFlightWriteGuard::new(
+                                    cb_state.in_flight_writes.clone(),
+                                    cb_state.write_gen.clone(),
+                                );
                                 let write_outcome = tokio::task::spawn_blocking(move || {
                                     let mut attempt = 0u8;
                                     loop {
@@ -3196,28 +3408,42 @@ async fn central_clipboard_watcher_loop<F>(
     let poll_ms = 1400;
 
     let mut was_sync_enabled = lock_unpoisoned(&cfg).clipboard_sync_enabled;
+    let mut had_peers = false;
     let mut poll = tokio::time::interval(Duration::from_millis(poll_ms));
     loop {
         poll.tick().await;
         let sync_enabled = lock_unpoisoned(&cfg).clipboard_sync_enabled;
         if !sync_enabled {
             was_sync_enabled = false;
+            had_peers = false;
             continue;
         }
         if should_baseline_on_sync_enable(was_sync_enabled, sync_enabled) {
             was_sync_enabled = true;
+            had_peers = false;
             cb_state.reset_baseline();
             continue;
         }
+        let _clip_op = cb_state.clip_op_lock.lock().await;
         if cb_state.in_flight_writes.load(Ordering::Acquire) > 0 {
             continue;
         }
+        let start_write_gen = cb_state.write_gen.load(Ordering::Acquire);
         let watch_epoch = account_epoch_shared.load(Ordering::Acquire);
         let targets: Vec<(String, Clipboard)> = lock_unpoisoned(&cb_state.peers)
             .values()
             .map(|(_, name, cb)| (name.clone(), cb.clone()))
             .collect();
         if targets.is_empty() {
+            // Keep baseline tracking fresh while no peer is attached so items
+            // copied before the first device connects are never broadcast (H-07).
+            had_peers = false;
+            cb_state.reset_baseline();
+            continue;
+        }
+        if !had_peers {
+            had_peers = true;
+            cb_state.reset_baseline();
             continue;
         }
         #[cfg(windows)]
@@ -3280,6 +3506,8 @@ async fn central_clipboard_watcher_loop<F>(
         .unwrap_or(LocalClipSnapshot::Empty);
         if account_epoch_shared.load(Ordering::Acquire) != watch_epoch
             || !lock_unpoisoned(&cfg).clipboard_sync_enabled
+            || cb_state.in_flight_writes.load(Ordering::Acquire) > 0
+            || cb_state.write_gen.load(Ordering::Acquire) != start_write_gen
         {
             continue;
         }
@@ -3302,12 +3530,15 @@ async fn central_clipboard_watcher_loop<F>(
             if matches!(snap, LocalClipSnapshot::Retry) {
                 continue;
             }
-            let _ = cb_state.last_seq.compare_exchange(
-                prev_seq,
-                cur_seq,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            // Abort if an inbound clipboard write raced while reading the OS
+            // clipboard so stale text is never broadcast back to peers (M-11).
+            if cb_state
+                .last_seq
+                .compare_exchange(prev_seq, cur_seq, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
             if matches!(snap, LocalClipSnapshot::Sensitive) {
                 tracing::debug!("skipping sensitive clipboard item (exclusion marker present)");
                 continue;
@@ -3315,20 +3546,14 @@ async fn central_clipboard_watcher_loop<F>(
         }
         match snap {
             LocalClipSnapshot::Text(txt) => {
-                let changed = {
-                    let mut guard = lock_unpoisoned(&cb_state.last_text);
-                    if *guard != txt {
-                        *guard = txt.clone();
-                        true
-                    } else {
-                        false
-                    }
-                };
+                let changed = { *lock_unpoisoned(&cb_state.last_text) != txt };
                 if changed {
                     let mut sent_names = Vec::new();
                     for (name, cb) in &targets {
                         if account_epoch_shared.load(Ordering::Acquire) != watch_epoch
                             || !lock_unpoisoned(&cfg).clipboard_sync_enabled
+                            || cb_state.in_flight_writes.load(Ordering::Acquire) > 0
+                            || cb_state.write_gen.load(Ordering::Acquire) != start_write_gen
                         {
                             break;
                         }
@@ -3336,7 +3561,12 @@ async fn central_clipboard_watcher_loop<F>(
                             sent_names.push(name.clone());
                         }
                     }
-                    if !sent_names.is_empty() {
+                    // Commit dedup state only after at least one send succeeds AND no
+                    // inbound clipboard write raced during the send (M-11, M-12).
+                    let raced_inbound = cb_state.in_flight_writes.load(Ordering::Acquire) > 0
+                        || cb_state.write_gen.load(Ordering::Acquire) != start_write_gen;
+                    if !sent_names.is_empty() && !raced_inbound {
+                        *lock_unpoisoned(&cb_state.last_text) = txt.clone();
                         let target_label = if sent_names.len() == 1 {
                             sent_names[0].clone()
                         } else {
@@ -3355,6 +3585,14 @@ async fn central_clipboard_watcher_loop<F>(
                                 thumb_path: None,
                             });
                         }
+                    } else {
+                        #[cfg(windows)]
+                        let _ = cb_state.last_seq.compare_exchange(
+                            cur_seq,
+                            prev_seq,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                     }
                 }
             }
@@ -3369,8 +3607,6 @@ async fn central_clipboard_watcher_loop<F>(
                 {
                     continue;
                 }
-                cb_state.last_img_hash.store(digest, Ordering::Release);
-                *lock_unpoisoned(&cb_state.last_text) = String::new();
                 let outbound_dir = cb_state.outbound_dir.clone();
                 let epoch_save = account_epoch_shared.clone();
                 let saved = tokio::task::spawn_blocking(move || {
@@ -3409,6 +3645,8 @@ async fn central_clipboard_watcher_loop<F>(
                     for (name, cb) in &targets {
                         if account_epoch_shared.load(Ordering::Acquire) != watch_epoch
                             || !lock_unpoisoned(&cfg).clipboard_sync_enabled
+                            || cb_state.in_flight_writes.load(Ordering::Acquire) > 0
+                            || cb_state.write_gen.load(Ordering::Acquire) != start_write_gen
                         {
                             break;
                         }
@@ -3427,7 +3665,13 @@ async fn central_clipboard_watcher_loop<F>(
                             sent_names.push(name.clone());
                         }
                     }
-                    if !sent_names.is_empty() {
+                    let raced_inbound = cb_state.in_flight_writes.load(Ordering::Acquire) > 0
+                        || cb_state.write_gen.load(Ordering::Acquire) != start_write_gen;
+                    if !sent_names.is_empty() && !raced_inbound {
+                        // Commit image dedup state only after save AND publish succeed
+                        // and no inbound write raced (M-11, M-12).
+                        cb_state.last_img_hash.store(digest, Ordering::Release);
+                        *lock_unpoisoned(&cb_state.last_text) = String::new();
                         let target_label = if sent_names.len() == 1 {
                             sent_names[0].clone()
                         } else {
@@ -3445,7 +3689,23 @@ async fn central_clipboard_watcher_loop<F>(
                                 thumb_path: Some(tmp.to_string_lossy().into_owned()),
                             });
                         }
+                    } else {
+                        #[cfg(windows)]
+                        let _ = cb_state.last_seq.compare_exchange(
+                            cur_seq,
+                            prev_seq,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                     }
+                } else {
+                    #[cfg(windows)]
+                    let _ = cb_state.last_seq.compare_exchange(
+                        cur_seq,
+                        prev_seq,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                 }
             }
             _ => {}

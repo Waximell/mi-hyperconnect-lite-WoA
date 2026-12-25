@@ -44,6 +44,52 @@ pub struct AppConfig {
     pub send_window_pos: Option<[f32; 2]>,
 }
 
+/// Returns `true` when `(major, build)` represents Windows 10 or older
+/// (Windows 11 starts at build `22000`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_win10_or_older_version(major: u32, build: u32) -> bool {
+    major < 10 || (major == 10 && build < 22_000)
+}
+
+/// Default value for `AppConfig::native_titlebar`: automatically enabled on
+/// Windows 10 (and older Windows builds `< 22000`) to avoid DPI cursor offset
+/// under frameless custom titlebars; disabled on Windows 11 (`>= 22000`) and
+/// non-Windows platforms.
+pub fn default_native_titlebar() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct RtlOsVersionInfoW {
+            dw_os_version_info_size: u32,
+            dw_major_version: u32,
+            dw_minor_version: u32,
+            dw_build_number: u32,
+            dw_platform_id: u32,
+            sz_csd_version: [u16; 128],
+        }
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
+        }
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        // SAFETY: `info` is a valid stack-allocated `RTL_OSVERSIONINFOW` with
+        // `dwOSVersionInfoSize` set to its exact byte size per `ntdll!RtlGetVersion`.
+        let status = unsafe { RtlGetVersion(&mut info) };
+        status == 0 && is_win10_or_older_version(info.dw_major_version, info.dw_build_number)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         let host = std::env::var("COMPUTERNAME")
@@ -70,7 +116,7 @@ impl Default for AppConfig {
             show_clipboard_popup: true,
             auto_open_folder_on_receive: false,
             show_shell_menu: true,
-            native_titlebar: false,
+            native_titlebar: default_native_titlebar(),
             setup_completed: false,
             device_name: host,
             settings_window_pos: None,
@@ -209,6 +255,64 @@ fn save_to_path(path: &std::path::Path, cfg: &AppConfig) -> Result<()> {
     write_private_file_sync(path, &json)
 }
 
+/// Cross-process advisory lock file serializing read-modify-write updates to
+/// `config.json` across daemon, Settings, SendFiles, and Update windows (M-21).
+struct CrossProcessConfigLock {
+    path: std::path::PathBuf,
+}
+
+impl CrossProcessConfigLock {
+    fn acquire(config_path: &std::path::Path) -> Result<Self> {
+        let lock_path = config_path.with_extension("json.lock");
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => {
+                    return Ok(Self { path: lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Break obviously stale locks left behind by crashed processes.
+                    if let Ok(meta) = std::fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && std::time::SystemTime::now()
+                            .duration_since(modified)
+                            .is_ok_and(|age| age > std::time::Duration::from_secs(10))
+                    {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "timed out acquiring cross-process config lock {}",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "failed to acquire cross-process config lock {}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CrossProcessConfigLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl AppConfig {
     /// Conservative defaults used when an existing `config.json` cannot be read or parsed,
     /// avoiding silently enabling autostart, clipboard sync, auto-accept, or shell integration.
@@ -239,7 +343,27 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<()> {
         let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
-        save_to_path(&paths::config_file(), self)
+        let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
+        save_to_path(&path, self)
+    }
+
+    /// Re-read `config.json`, apply `merge` against the on-disk snapshot, and
+    /// write the result while holding `CrossProcessConfigLock` across the entire
+    /// read-merge-write critical section (M-21).
+    pub fn save_merging_disk_fields<F>(&self, merge: F) -> Result<Self>
+    where
+        F: FnOnce(Self, Option<&Self>) -> Self,
+    {
+        let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
+        let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
+        let disk = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
+        let merged = merge(self.clone(), disk.as_ref());
+        save_to_path(&path, &merged)?;
+        Ok(merged)
     }
 
     /// Persist only one window's saved position without clobbering concurrent changes
@@ -247,6 +371,7 @@ impl AppConfig {
     pub fn save_window_pos(is_send: bool, pos: [f32; 2]) -> Result<()> {
         let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
         let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(cfg) => cfg,
@@ -281,6 +406,7 @@ impl AppConfig {
     pub fn save_update_source(source: UpdateSource) -> Result<()> {
         let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
         let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(cfg) => cfg,
@@ -311,6 +437,7 @@ impl AppConfig {
     pub fn record_send_success() -> Result<(u32, bool)> {
         let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
         let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(cfg) => cfg,
@@ -341,6 +468,7 @@ impl AppConfig {
     pub fn dismiss_star_prompt() -> Result<()> {
         let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
         let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(cfg) => cfg,
@@ -383,6 +511,17 @@ mod tests {
         assert_eq!(cfg.settings_window_pos, None);
         assert_eq!(cfg.send_window_pos, None);
         assert_eq!(cfg.device_name, "TestPC");
+        assert_eq!(cfg.native_titlebar, default_native_titlebar());
+    }
+
+    #[test]
+    fn win10_version_detection_distinguishes_win10_from_win11() {
+        assert!(is_win10_or_older_version(6, 7601)); // Win7
+        assert!(is_win10_or_older_version(10, 19045)); // Win10 22H2
+        assert!(is_win10_or_older_version(10, 21999)); // Pre-Win11
+        assert!(!is_win10_or_older_version(10, 22000)); // Win11 21H2
+        assert!(!is_win10_or_older_version(10, 26300)); // Win11 26H2
+        assert!(!is_win10_or_older_version(11, 1));
     }
 
     #[test]

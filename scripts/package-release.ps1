@@ -178,8 +178,8 @@ $exeHash = (Get-FileHash -Algorithm SHA256 $exe).Hash
 $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash
 @"
 $zipHash  $pkgName.zip
-$exeHash  mi-hyperconnect.exe
 "@ | Set-Content -Path $sumPath -Encoding ASCII
 
+Write-Host "exe sha256 (inside $pkgName.zip): $exeHash"
 Get-Item $zipPath, $sumPath | Select-Object Name, Length
 Get-Content $sumPath

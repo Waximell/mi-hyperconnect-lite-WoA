@@ -12,7 +12,9 @@ use std::{io, sync::atomic::Ordering};
 impl PhysicalActor {
     pub(super) async fn flush(&mut self) -> Result<()> {
         if let Err(error) = self.transport.flush().await {
-            if self.secondary_ready && self.physical_active(1) {
+            // Match `receive/physical.rs`: retire primary onto an active
+            // secondary even during pending upgrade attachment (N-01).
+            if (self.secondary_ready || self.upgrade.is_some()) && self.physical_active(1) {
                 tracing::warn!(
                     target: "session",
                     "[session] session={} primary {} flush failed while secondary is active ({error:#}); retiring primary",

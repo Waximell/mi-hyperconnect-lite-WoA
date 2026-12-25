@@ -145,6 +145,14 @@ impl Lifecycle {
                 guard.state.describe(),
                 next.describe()
             );
+            // `Closing` and `Closed` are monotonic terminal states: never let
+            // a late upgrade/secondary error flip them back to `Active` (M-05).
+            if matches!(
+                guard.state,
+                SessionState::Closing { .. } | SessionState::Closed
+            ) {
+                return;
+            }
         }
         tracing::info!(
             target: "session",

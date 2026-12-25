@@ -333,7 +333,8 @@ async fn fetch_files(
         let directory = context.cache.join(uuid::Uuid::new_v4().to_string());
         tokio::fs::create_dir(&directory).await?;
         let destination = directory.join(&basename);
-        let mut file_rx = channel.subscribe();
+        // Reuse `incoming` directly for `receive_file_limited` so no idle
+        // broadcast receiver can stall `MediaActor`'s backpressure gate (R-02).
         let mut failed_rx = channel.subscribe();
         let content_req = ClipboardEnvelope {
             kind: Some(KIND_FILE_CONTENT_REQUEST),
@@ -343,18 +344,36 @@ async fn fetch_files(
             }),
             ..Default::default()
         };
-        channel.send(&content_req.encode_to_vec()).await?;
-        let received = tokio::select! {
-            result = channel_file::receive_file_limited(channel, &mut file_rx, &destination, TIMEOUT, Some(max_bytes)) => result.with_context(|| format!("UniversalClipboard file receive sequence={} item={item}", metadata.sequence))?,
+        if let Err(err) = channel.send(&content_req.encode_to_vec()).await {
+            let _ = tokio::fs::remove_dir_all(&directory).await;
+            return Err(err);
+        }
+        let received_res = tokio::select! {
+            result = channel_file::receive_file_limited(channel, incoming, &destination, TIMEOUT, Some(max_bytes)) => {
+                result.with_context(|| format!("UniversalClipboard file receive sequence={} item={item}", metadata.sequence))
+            }
             failure = receive_message(&mut failed_rx, KIND_FILE_FAILURE) => {
-                let failure = failure?.file_failure.unwrap_or_default();
-                bail!("phone rejected clipboard file content request: status={}", failure.status());
-            },
+                match failure {
+                    Ok(env) => {
+                        let f = env.file_failure.unwrap_or_default();
+                        Err(anyhow::anyhow!("phone rejected clipboard file content request: status={}", f.status()))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
         };
-        ensure!(
-            received.bytes == *size,
-            "clipboard file size does not match phone metadata"
-        );
+        let received = match received_res {
+            Ok(received) => received,
+            Err(err) => {
+                // Remove the UUID staging subdirectory on any failure (N-03).
+                let _ = tokio::fs::remove_dir_all(&directory).await;
+                return Err(err);
+            }
+        };
+        if received.bytes != *size {
+            let _ = tokio::fs::remove_dir_all(&directory).await;
+            bail!("clipboard file size does not match phone metadata");
+        }
         fetched_bytes = fetched_bytes.saturating_add(received.bytes);
         out.push(ClipboardFile {
             path: received.path,

@@ -679,6 +679,15 @@ mod imp {
             match child.try_wait()? {
                 Some(status) => break status,
                 None if Instant::now() >= deadline => {
+                    // Kill child process tree (e.g. `netsh.exe` spawned under `cmd.exe`)
+                    // so timed-out probes never leak subprocesses or pipe readers (M-10).
+                    let pid = child.id();
+                    let _ = Command::new(system32_exe("taskkill.exe"))
+                        .args(["/T", "/F", "/PID", &pid.to_string()])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(std::io::Error::new(
@@ -732,13 +741,60 @@ mod imp {
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    pub fn parse_wlan_interfaces(text: &str) -> Option<WlanAdapterInfo> {
-        let mut iface: Option<String> = None;
-        let mut mac: Option<String> = None;
+    pub fn parse_current_wlan_profile(text: &str) -> Option<String> {
+        parse_current_wlan_profile_for_iface(text, "")
+    }
+
+    /// Return the connected WLAN profile name strictly for `target_iface`
+    /// (or the first connected adapter when `target_iface` is empty) so
+    /// multi-WLAN cleanup never reads another adapter's state (M-06).
+    pub fn parse_current_wlan_profile_for_iface(text: &str, target_iface: &str) -> Option<String> {
+        let target = target_iface.trim();
+        let mut cur_name: Option<String> = None;
         let mut connected = false;
-        let mut ssid: Option<String> = None;
-        let mut radio_hw_off = false;
-        let mut radio_sw_off = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "name" || key == "名称" {
+                cur_name = Some(val.to_string());
+                connected = false;
+            } else if key == "state" || key == "状态" {
+                let lv = val.to_ascii_lowercase();
+                connected = lv == "connected" || lv == "已连接";
+            } else if (key == "profile" || key == "配置文件") && !val.is_empty() && connected {
+                let iface_matches = target.is_empty()
+                    || cur_name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(target));
+                if iface_matches {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn parse_wlan_interfaces(text: &str) -> Option<WlanAdapterInfo> {
+        // Parse each adapter block independently so state/SSID/radio-off never
+        // bleed across multiple WLAN interfaces (M-08).
+        #[derive(Default)]
+        struct Block {
+            iface: Option<String>,
+            mac: Option<String>,
+            connected: bool,
+            ssid: Option<String>,
+            radio_hw_off: bool,
+            radio_sw_off: bool,
+        }
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut cur = Block::default();
 
         for raw in text.lines() {
             let line = raw.trim();
@@ -750,38 +806,48 @@ mod imp {
             };
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if (key == "name" || key == "名称") && iface.is_none() && !val.is_empty() {
-                iface = Some(val.to_string());
-            } else if (key == "physical address" || key == "物理地址")
-                && mac.is_none()
-                && val.len() >= 17
-            {
-                mac = Some(val.to_ascii_lowercase());
+            if (key == "name" || key == "名称") && !val.is_empty() {
+                if cur.iface.is_some() {
+                    blocks.push(std::mem::take(&mut cur));
+                }
+                cur.iface = Some(val.to_string());
+            } else if (key == "physical address" || key == "物理地址") && val.len() >= 17 {
+                cur.mac = Some(val.to_ascii_lowercase());
             } else if key == "state" || key == "状态" {
                 let lv = val.to_ascii_lowercase();
-                if lv == "connected" || lv == "已连接" {
-                    connected = true;
-                }
-            } else if (key == "ssid") && !val.is_empty() && connected && ssid.is_none() {
-                ssid = Some(val.to_string());
+                cur.connected = lv == "connected" || lv == "已连接";
+            } else if key == "ssid" && !val.is_empty() && cur.connected && cur.ssid.is_none() {
+                cur.ssid = Some(val.to_string());
             } else if (key == "hardware" || key == "硬件")
                 && (val.eq_ignore_ascii_case("off") || val == "关")
             {
-                radio_hw_off = true;
+                cur.radio_hw_off = true;
             } else if (key == "software" || key == "软件")
                 && (val.eq_ignore_ascii_case("off") || val == "关")
             {
-                radio_sw_off = true;
+                cur.radio_sw_off = true;
             }
         }
-
-        if radio_hw_off || radio_sw_off {
-            return None;
+        if cur.iface.is_some() {
+            blocks.push(cur);
         }
+
+        let usable = blocks
+            .into_iter()
+            .filter(|b| !b.radio_hw_off && !b.radio_sw_off && b.iface.is_some() && b.mac.is_some())
+            .collect::<Vec<_>>();
+        let chosen = usable
+            .iter()
+            .find(|b| b.connected)
+            .or_else(|| usable.first())?;
         Some(WlanAdapterInfo {
-            interface_name: iface?,
-            mac_address: mac?,
-            connected_ssid: ssid,
+            interface_name: chosen.iface.clone()?,
+            mac_address: chosen.mac.clone()?,
+            connected_ssid: if chosen.connected {
+                chosen.ssid.clone()
+            } else {
+                None
+            },
         })
     }
 
@@ -884,9 +950,9 @@ mod imp {
             );
             return;
         }
-        clear_restore_state();
-
         let Some(wlan) = WlanSession::open_primary() else {
+            // Keep restore state when WLAN handle cannot be opened so the next
+            // startup can retry crash recovery (M-06).
             return;
         };
         let current = wlan.current_profile_name();
@@ -898,6 +964,7 @@ mod imp {
             tracing::info!("[p2p] disconnected from stale P2P profile {current:?} (rc={rc})");
         }
         let mut removed = 0usize;
+        let mut all_ok = true;
         for name in wlan.list_profiles() {
             if name.starts_with(P2P_PROFILE_PREFIX) {
                 let rc = wlan.delete_profile(&name);
@@ -905,6 +972,7 @@ mod imp {
                     removed += 1;
                     tracing::info!("[p2p] deleted stale P2P WLAN profile: {name}");
                 } else {
+                    all_ok = false;
                     tracing::warn!("[p2p] failed to delete stale profile {name} (rc={rc})");
                 }
             }
@@ -915,11 +983,17 @@ mod imp {
                 .filter(|s| !s.starts_with(P2P_PROFILE_PREFIX))
         {
             let rc = wlan.connect_profile(&prev);
+            if rc != 0 {
+                all_ok = false;
+            }
             tracing::info!(
                 "[p2p] restored previous WLAN profile after crash recovery: {prev} (rc={rc})"
             );
         } else if removed > 0 {
             tracing::info!("[p2p] startup cleanup removed {removed} stale P2P WLAN profile(s)");
+        }
+        if all_ok {
+            clear_restore_state();
         }
     }
 
@@ -954,21 +1028,33 @@ mod imp {
                 None => WlanSession::open_primary(),
             };
             if let Some(wlan) = wlan {
-                let d_rc = wlan.disconnect();
-                let del_rc = wlan.delete_profile(&self.profile_name);
-                if d_rc != 0 {
-                    tracing::debug!("[p2p] WlanDisconnect rc={d_rc}");
+                // Only disconnect if the adapter is still on our temporary P2P
+                // profile; do not kick the user off a network they switched to (M-06).
+                let current_profile = wlan.current_profile_name();
+                let still_on_temp = current_profile.as_deref().is_some_and(|name| {
+                    name == self.profile_name || name.starts_with(P2P_PROFILE_PREFIX)
+                });
+                let mut restore_ok = true;
+                if still_on_temp {
+                    let d_rc = wlan.disconnect();
+                    if d_rc != 0 {
+                        tracing::debug!("[p2p] WlanDisconnect rc={d_rc}");
+                    }
                 }
+                let del_rc = wlan.delete_profile(&self.profile_name);
                 if del_rc != 0 {
                     tracing::debug!("[p2p] WlanDeleteProfile({}) rc={del_rc}", self.profile_name);
                 }
-                if let Some(ref prev) = self.prev_ssid {
+                if (still_on_temp || current_profile.is_none())
+                    && let Some(ref prev) = self.prev_ssid
+                {
                     tracing::info!(
                         "[p2p] restoring previous WLAN profile on interface={} (profile={prev})",
                         self.iface
                     );
                     let c_rc = wlan.connect_profile(prev);
                     if c_rc != 0 {
+                        restore_ok = false;
                         tracing::warn!("[p2p] WlanConnect({prev}) failed rc={c_rc}");
                     }
                 } else {
@@ -977,13 +1063,23 @@ mod imp {
                         self.iface
                     );
                 }
-                clear_restore_state();
+                if restore_ok {
+                    clear_restore_state();
+                }
                 return;
             }
-            crate::warn_on_err!(
-                run_netsh(&["wlan", "disconnect", &format!("interface={}", self.iface),]),
-                "[p2p] netsh wlan disconnect failed"
-            );
+            let current_profile = read_interfaces_utf8()
+                .and_then(|text| parse_current_wlan_profile_for_iface(&text, &self.iface));
+            let still_on_temp = current_profile.as_deref().is_some_and(|name| {
+                name == self.profile_name || name.starts_with(P2P_PROFILE_PREFIX)
+            });
+            let mut restore_ok = true;
+            if still_on_temp {
+                crate::warn_on_err!(
+                    run_netsh(&["wlan", "disconnect", &format!("interface={}", self.iface),]),
+                    "[p2p] netsh wlan disconnect failed"
+                );
+            }
             crate::warn_on_err!(
                 run_netsh(&[
                     "wlan",
@@ -994,27 +1090,42 @@ mod imp {
                 ]),
                 "[p2p] netsh wlan delete profile failed"
             );
-            if let Some(ref prev) = self.prev_ssid {
+            if (still_on_temp || current_profile.is_none())
+                && let Some(ref prev) = self.prev_ssid
+            {
                 tracing::info!(
                     "[p2p] restoring previous WLAN profile on interface={} (profile={prev})",
                     self.iface
                 );
-                crate::warn_on_err!(
-                    run_netsh(&[
-                        "wlan",
-                        "connect",
-                        &format!("name={prev}"),
-                        &format!("interface={}", self.iface),
-                    ]),
-                    "[p2p] netsh wlan connect restore failed"
-                );
+                match run_netsh(&[
+                    "wlan",
+                    "connect",
+                    &format!("name={prev}"),
+                    &format!("interface={}", self.iface),
+                ]) {
+                    Ok(out) if out.status.success() => {}
+                    Ok(out) => {
+                        restore_ok = false;
+                        tracing::warn!(
+                            "[p2p] netsh wlan connect restore failed status={} stderr={}",
+                            out.status,
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                    }
+                    Err(err) => {
+                        restore_ok = false;
+                        tracing::warn!("[p2p] netsh wlan connect restore failed: {err:#}");
+                    }
+                }
             } else {
                 tracing::info!(
                     "[p2p] removed temporary P2P WLAN profile on interface={}",
                     self.iface
                 );
             }
-            clear_restore_state();
+            if restore_ok {
+                clear_restore_state();
+            }
         }
     }
 
@@ -1126,7 +1237,7 @@ mod imp {
 
     pub(super) fn is_addr_not_ready(err: &std::io::Error) -> bool {
         err.kind() == std::io::ErrorKind::AddrNotAvailable
-            || matches!(err.raw_os_error(), Some(10049 | 10051))
+            || matches!(err.raw_os_error(), Some(10049..=10051))
     }
 
     fn probe_p2p_udp_ready(local_ip: Ipv4Addr, peer: SocketAddr) -> std::io::Result<()> {
@@ -1174,6 +1285,22 @@ mod imp {
                 continue;
             }
             return Err(anyhow::Error::from(err).context("bind secondary P2P UDP socket"));
+        }
+    }
+
+    pub(super) fn should_cancel_p2p_join_event(
+        target_full: u32,
+        recv: &std::result::Result<
+            crate::session::SessionEvent,
+            tokio::sync::broadcast::error::RecvError,
+        >,
+    ) -> bool {
+        match recv {
+            Ok(crate::session::SessionEvent::LinkUpgradeFailed { full, .. }) => {
+                *full == target_full
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => true,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) | Ok(_) => false,
         }
     }
 
@@ -1268,18 +1395,18 @@ mod imp {
                         if !connected_issued || last_connect_try.elapsed() >= retry_after {
                             if !scanned_once {
                                 let scan_rc = wlan.scan();
+                                scanned_once = true;
                                 tracing::debug!(
                                     "[p2p] triggered WlanScan before connect on {iface} (rc={scan_rc})"
                                 );
                                 if scan_rc == 0 {
-                                    scanned_once = true;
-                                }
-                                for _ in 0..7 {
-                                    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                                        guard.cleanup();
-                                        bail!("P2P join cancelled because session closed");
+                                    for _ in 0..7 {
+                                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                            guard.cleanup();
+                                            bail!("P2P join cancelled because session closed");
+                                        }
+                                        std::thread::sleep(Duration::from_millis(50));
                                     }
-                                    std::thread::sleep(Duration::from_millis(50));
                                 }
                             }
                             let rc = wlan.connect_profile(&profile_name);
@@ -1304,12 +1431,13 @@ mod imp {
             }
         }
 
-        // Fallback if wlanapi handle could not be opened.
-        let ssid_owned = ssid.to_string();
+        // Fallback if wlanapi handle could not be opened: capture the Windows
+        // WLAN profile name (not SSID) for `netsh wlan connect name=` (M-07).
+        let temp_profile = profile_name.clone();
         let prev_handle = std::thread::spawn(move || {
-            detect_windows_wlan()
-                .and_then(|info| info.connected_ssid)
-                .filter(|s| s != &ssid_owned && !s.starts_with(P2P_PROFILE_PREFIX))
+            read_interfaces_utf8()
+                .and_then(|text| parse_current_wlan_profile(&text))
+                .filter(|p| p != &temp_profile && !p.starts_with(P2P_PROFILE_PREFIX))
         });
 
         let xml_path: PathBuf = std::env::temp_dir().join(format!(
@@ -1425,6 +1553,7 @@ mod imp {
         iface: String,
         own_mac: String,
         timeout: Duration,
+        mut session_events: broadcast::Receiver<SessionEvent>,
     ) -> Result<()> {
         if !offer.medium.is_p2p() {
             return Ok(());
@@ -1468,6 +1597,9 @@ mod imp {
         );
         tracing::debug!("[p2p] joining phone GO details ssid={ssid} kcp={kcp_ip}:{kcp_port}");
 
+        // Reuse the pre-drain receiver so no `LinkUpgradeFailed` emitted between
+        // draining and starting the join can be lost (M-09).
+        let mut session_events_open = true;
         // Move `busy_guard` and `join_slot` into the blocking task so cancelling `handle_offer`
         // cannot release `JOIN_IN_PROGRESS` while `join_softap_blocking` is still executing.
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1495,26 +1627,50 @@ mod imp {
             })
         });
         let (local_ip, mut lease) = loop {
-            tokio::select! {
+            let cancel_reason = tokio::select! {
                 joined = &mut join_handle => {
                     break joined.context("P2P join worker panicked")??;
                 }
-                _ = tokio::time::sleep(Duration::from_millis(120)) => {
-                    if session.is_closed() {
-                        cancel_flag.store(true, std::sync::atomic::Ordering::Release);
-                        let _ = session.cancel_link_upgrade(full).await;
-                        // Wait for blocking cleanup so Wi-Fi is restored before returning.
-                        let joined = join_handle.await.context("P2P join worker panicked")?;
-                        if let Ok((_, mut lease)) = joined {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                lease.guard.cleanup();
-                                drop(lease);
-                            })
-                            .await;
+                ev = session_events.recv(), if session_events_open => {
+                    match &ev {
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::debug!(
+                                "[p2p] session events lagged by {skipped} while waiting for P2P join; relying on is_closed/deadline"
+                            );
+                            None
                         }
-                        bail!("P2P join cancelled because session closed");
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            session_events_open = false;
+                            Some("session event channel closed")
+                        }
+                        Ok(crate::session::SessionEvent::LinkUpgradeFailed { full: failed_full, reason })
+                            if should_cancel_p2p_join_event(full, &ev) =>
+                        {
+                            tracing::info!(
+                                "[p2p] cancelling in-flight join on full={failed_full} after LinkUpgradeFailed: {reason}"
+                            );
+                            Some("link upgrade failed")
+                        }
+                        Ok(_) => None,
                     }
                 }
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                    session.is_closed().then_some("session closed")
+                }
+            };
+            if let Some(reason) = cancel_reason {
+                cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                let _ = session.cancel_link_upgrade(full).await;
+                // Wait for blocking cleanup so Wi-Fi is restored before returning.
+                let joined = join_handle.await.context("P2P join worker panicked")?;
+                if let Ok((_, mut lease)) = joined {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        lease.guard.cleanup();
+                        drop(lease);
+                    })
+                    .await;
+                }
+                bail!("P2P join cancelled ({reason})");
             }
         };
 
@@ -1632,64 +1788,105 @@ mod imp {
         own_mac: String,
     ) -> tokio::task::JoinHandle<()> {
         let mut events = session.events();
+        let mut failed_fulls = std::collections::HashSet::<u32>::new();
         tokio::spawn(async move {
             loop {
-                match events.recv().await {
+                let ev = tokio::select! {
+                    ev = events.recv() => ev,
+                    // Exit promptly if the actor panicked/aborted without emitting
+                    // `Disconnected` (this task holds a `Session` Arc, L-03).
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                        if session.is_closed() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                match ev {
+                    Ok(SessionEvent::LinkUpgradeFailed { full, .. }) => {
+                        failed_fulls.insert(full);
+                    }
                     Ok(SessionEvent::LinkUpgrade {
                         full,
                         outgoing: false,
                         frame,
                         ..
-                    }) => match UpgradeOffer::decode(&frame) {
-                        Ok(Some(offer)) if offer.medium.is_p2p() => {
-                            let is_lan = session.link_kind() == Some(LinkKind::Lan);
-                            let prefer_p2p = session.prefer_p2p_upgrade();
-                            // P2-3: only probe the routing table when the
-                            // result can change the decision below, i.e.
-                            // LAN with P2P upgrade preferred. When
-                            // `!prefer_p2p` the offer is skipped regardless
-                            // of `hotspot_gw`, and when `!is_lan` it is
-                            // never skipped here, so the skip decision is
-                            // identical to probing unconditionally.
-                            let hotspot_gw = is_lan
-                                && prefer_p2p
-                                && crate::discovery::is_peer_default_gateway(
-                                    session.local_ip(),
-                                    session.peer_ip(),
-                                );
-                            if is_lan && (!prefer_p2p || hotspot_gw) {
-                                tracing::info!(
-                                    "[p2p] session={} skipping inbound P2P offer full={full} (prefer_p2p={prefer_p2p}, hotspot_gw={hotspot_gw})",
+                    }) => {
+                        // Subscribe BEFORE draining so any `LinkUpgradeFailed` emitted
+                        // concurrently after drain returns `Empty` is captured in
+                        // `offer_events` (M-09).
+                        let offer_events = session.events();
+                        loop {
+                            match events.try_recv() {
+                                Ok(SessionEvent::LinkUpgradeFailed { full: f, .. }) => {
+                                    if failed_fulls.len() >= 256 {
+                                        failed_fulls.clear();
+                                    }
+                                    failed_fulls.insert(f);
+                                }
+                                Ok(SessionEvent::Disconnected(_))
+                                | Err(broadcast::error::TryRecvError::Closed) => {
+                                    return;
+                                }
+                                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::TryRecvError::Empty) => break,
+                            }
+                        }
+                        if failed_fulls.remove(&full) {
+                            tracing::debug!(
+                                "[p2p] session={} skipping already-failed queued offer full={full}",
+                                session.log_id()
+                            );
+                            continue;
+                        }
+                        match UpgradeOffer::decode(&frame) {
+                            Ok(Some(offer)) if offer.medium.is_p2p() => {
+                                let is_lan = session.link_kind() == Some(LinkKind::Lan);
+                                let prefer_p2p = session.prefer_p2p_upgrade();
+                                let hotspot_gw = is_lan
+                                    && prefer_p2p
+                                    && crate::discovery::is_peer_default_gateway(
+                                        session.local_ip(),
+                                        session.peer_ip(),
+                                    );
+                                if is_lan && (!prefer_p2p || hotspot_gw) {
+                                    tracing::info!(
+                                        "[p2p] session={} skipping inbound P2P offer full={full} (prefer_p2p={prefer_p2p}, hotspot_gw={hotspot_gw})",
+                                        session.log_id()
+                                    );
+                                    let _ = session.cancel_link_upgrade(full).await;
+                                    continue;
+                                }
+                                if let Err(err) = handle_offer(
+                                    &session,
+                                    full,
+                                    offer,
+                                    wlan_iface.clone(),
+                                    own_mac.clone(),
+                                    JOIN_TIMEOUT,
+                                    offer_events,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        "[p2p] session={} inbound P2P upgrade failed full={full}: {err:#}",
+                                        session.log_id()
+                                    );
+                                    // Immediately cancel so the session falls back to LAN
+                                    // instead of stalling until the 24s/30s deadline (H-03).
+                                    let _ = session.cancel_link_upgrade(full).await;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    "[p2p] session={} failed to decode LinkUpgrade offer full={full}: {err:#}",
                                     session.log_id()
                                 );
                                 let _ = session.cancel_link_upgrade(full).await;
-                                continue;
-                            }
-                            if let Err(err) = handle_offer(
-                                &session,
-                                full,
-                                offer,
-                                wlan_iface.clone(),
-                                own_mac.clone(),
-                                JOIN_TIMEOUT,
-                            )
-                            .await
-                            {
-                                tracing::warn!(
-                                    "[p2p] session={} inbound P2P upgrade failed full={full}: {err:#}",
-                                    session.log_id()
-                                );
                             }
                         }
-                        Ok(_) => {}
-                        Err(err) => {
-                            tracing::warn!(
-                                "[p2p] session={} failed to decode LinkUpgrade offer full={full}: {err:#}",
-                                session.log_id()
-                            );
-                            let _ = session.cancel_link_upgrade(full).await;
-                        }
-                    },
+                    }
                     Ok(SessionEvent::Disconnected(_))
                     | Err(broadcast::error::RecvError::Closed) => break,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1795,12 +1992,41 @@ mod tests {
             &std::io::Error::from_raw_os_error(10049)
         ));
         assert!(super::imp::is_addr_not_ready(
+            &std::io::Error::from_raw_os_error(10050)
+        ));
+        assert!(super::imp::is_addr_not_ready(
             &std::io::Error::from_raw_os_error(10051)
         ));
         assert!(!super::imp::is_addr_not_ready(&std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "denied",
         )));
+    }
+
+    #[test]
+    fn should_cancel_p2p_join_event_filters_full_and_lagged() {
+        assert!(super::imp::should_cancel_p2p_join_event(
+            42,
+            &Ok(crate::session::SessionEvent::LinkUpgradeFailed {
+                full: 42,
+                reason: "timeout".into(),
+            })
+        ));
+        assert!(!super::imp::should_cancel_p2p_join_event(
+            42,
+            &Ok(crate::session::SessionEvent::LinkUpgradeFailed {
+                full: 99,
+                reason: "other".into(),
+            })
+        ));
+        assert!(!super::imp::should_cancel_p2p_join_event(
+            42,
+            &Err(tokio::sync::broadcast::error::RecvError::Lagged(5))
+        ));
+        assert!(super::imp::should_cancel_p2p_join_event(
+            42,
+            &Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ));
     }
 
     #[test]

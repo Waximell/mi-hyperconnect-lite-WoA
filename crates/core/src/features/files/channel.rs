@@ -40,10 +40,7 @@ async fn next_packet(
             let event = match incoming.recv().await {
                 Ok(event) => event,
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(
-                        "[files] SDK FILE event stream lagged by {skipped} events; continuing"
-                    );
-                    continue;
+                    bail!("SDK FILE event stream lagged by {skipped} events (data lost)");
                 }
                 Err(err) => return Err(err).context("SDK FILE event stream ended"),
             };
@@ -107,10 +104,7 @@ pub(crate) async fn send_file(
                     }
                     Err(broadcast::error::TryRecvError::Empty) => break,
                     Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                        tracing::warn!(
-                            "[files] SDK FILE control stream lagged by {skipped} events during send; continuing"
-                        );
-                        continue;
+                        bail!("SDK FILE control stream lagged by {skipped} events during send");
                     }
                     Err(error) => {
                         return Err(error).context("SDK FILE control stream ended during send");

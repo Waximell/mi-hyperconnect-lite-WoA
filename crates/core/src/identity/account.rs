@@ -976,7 +976,7 @@ impl AccountStore {
             &serde_json::to_vec_pretty(credentials)?,
         )
         .await?;
-        let account =
+        let mut account =
             match Account::register_profile_with_install_root(staging_dir, &self.root, profile)
                 .await
             {
@@ -991,24 +991,54 @@ impl AccountStore {
             let _ = tokio::fs::remove_dir_all(staging_dir).await;
             return Ok(None);
         }
-        // Atomically swap `staging_dir` into `target_dir`, rolling back on failure.
-        if target_dir.exists() {
-            let backup_dir = self
+        // Atomically swap `staging_dir` into `target_dir` and keep `backup_dir`
+        // until `index.json` is committed, rolling back on any failure (M-19).
+        let backup_dir = if target_dir.exists() {
+            let backup = self
                 .root
                 .join(format!(".{id}.bak.{}", uuid::Uuid::new_v4().simple()));
-            std::fs::rename(&target_dir, &backup_dir)
+            std::fs::rename(&target_dir, &backup)
                 .context("failed to back up existing account directory")?;
             if let Err(err) = std::fs::rename(staging_dir, &target_dir) {
-                let _ = std::fs::rename(&backup_dir, &target_dir);
+                let _ = std::fs::rename(&backup, &target_dir);
                 let _ = tokio::fs::remove_dir_all(staging_dir).await;
                 return Err(err).context("failed to commit staged account directory");
             }
-            let _ = std::fs::remove_dir_all(&backup_dir);
+            Some(backup)
         } else {
             std::fs::rename(staging_dir, &target_dir)
                 .context("failed to commit staged account directory")?;
-        }
-        let mut index = self.load_index()?;
+            None
+        };
+        let rollback_swap = |backup: &Option<PathBuf>| {
+            if let Err(err) = std::fs::remove_dir_all(&target_dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    "failed to remove partial account directory {} during rollback: {err}",
+                    target_dir.display()
+                );
+            }
+            if let Some(bak) = backup
+                && let Err(err) = std::fs::rename(bak, &target_dir)
+            {
+                tracing::error!(
+                    "failed to restore backup account directory {} -> {}: {err}",
+                    bak.display(),
+                    target_dir.display()
+                );
+            }
+        };
+        // Update in-memory directory after renaming `staging_dir` -> `target_dir`
+        // so peer certificate caching writes to the permanent account directory (K3-N1).
+        commit_account_directory(&mut account, &target_dir);
+        let mut index = match self.load_index() {
+            Ok(idx) => idx,
+            Err(err) => {
+                rollback_swap(&backup_dir);
+                return Err(err);
+            }
+        };
         let record = AccountRecord {
             id: id.clone(),
             user_id: credentials.user_id.trim().to_owned(),
@@ -1025,8 +1055,153 @@ impl AccountStore {
             index.accounts.push(record.clone());
         }
         index.active_id = Some(id);
-        self.save_index(&index)?;
+        if let Err(err) = self.save_index(&index) {
+            rollback_swap(&backup_dir);
+            return Err(err);
+        }
+        if let Some(backup) = backup_dir {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
         Ok(Some((record, account)))
+    }
+
+    /// Like `complete_login_if`, but holds `commit_lock` across the final
+    /// `allow_commit` check, directory swap, `index.json` commit, and
+    /// `on_committed` handoff so cancellation/refresh/logout can never race
+    /// with disk commitment or trigger destructive post-hoc `remove(id)` (H-02, R-01).
+    pub async fn complete_login_guarded<S, F, C>(
+        &self,
+        staging_dir: &Path,
+        credentials: &Credentials,
+        profile: DeviceProfile,
+        commit_lock: &std::sync::Mutex<S>,
+        allow_commit: F,
+        on_committed: C,
+    ) -> Result<Option<(AccountRecord, Account)>>
+    where
+        F: FnOnce(&S) -> bool,
+        C: FnOnce(&mut S, &AccountRecord, &Account),
+    {
+        ensure!(
+            !credentials.user_id.trim().is_empty(),
+            "account credentials missing user_id"
+        );
+        let id = format!("{}-{}", credentials.user_id.trim(), profile.slug());
+        let target_dir = self.account_dir(&id)?;
+        ensure_private_dir_sync(staging_dir)?;
+        save_secret(
+            &staging_dir.join("credentials.json"),
+            &serde_json::to_vec_pretty(credentials)?,
+        )
+        .await?;
+        let mut account =
+            match Account::register_profile_with_install_root(staging_dir, &self.root, profile)
+                .await
+            {
+                Ok(account) => account,
+                Err(err) => {
+                    let _ = tokio::fs::remove_dir_all(staging_dir).await;
+                    return Err(err);
+                }
+            };
+        let commit_res: Result<Option<(AccountRecord, Account, Option<PathBuf>)>> = {
+            let mut guard = commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !allow_commit(&guard) {
+                Ok(None)
+            } else {
+                let backup_dir = if target_dir.exists() {
+                    let backup = self
+                        .root
+                        .join(format!(".{id}.bak.{}", uuid::Uuid::new_v4().simple()));
+                    std::fs::rename(&target_dir, &backup)
+                        .context("failed to back up existing account directory")?;
+                    if let Err(err) = std::fs::rename(staging_dir, &target_dir) {
+                        let _ = std::fs::rename(&backup, &target_dir);
+                        Err(err).context("failed to commit staged account directory")
+                    } else {
+                        Ok(Some(backup))
+                    }
+                } else {
+                    std::fs::rename(staging_dir, &target_dir)
+                        .context("failed to commit staged account directory")
+                        .map(|()| None)
+                };
+                match backup_dir {
+                    Err(err) => Err(err),
+                    Ok(backup_dir) => {
+                        let rollback_swap = |backup: &Option<PathBuf>| {
+                            if let Err(err) = std::fs::remove_dir_all(&target_dir)
+                                && err.kind() != std::io::ErrorKind::NotFound
+                            {
+                                tracing::warn!(
+                                    "failed to remove partial account directory {} during rollback: {err}",
+                                    target_dir.display()
+                                );
+                            }
+                            if let Some(bak) = backup
+                                && let Err(err) = std::fs::rename(bak, &target_dir)
+                            {
+                                tracing::error!(
+                                    "failed to restore backup account directory {} -> {}: {err}",
+                                    bak.display(),
+                                    target_dir.display()
+                                );
+                            }
+                        };
+                        commit_account_directory(&mut account, &target_dir);
+                        match self.load_index() {
+                            Err(err) => {
+                                rollback_swap(&backup_dir);
+                                Err(err)
+                            }
+                            Ok(mut index) => {
+                                let record = AccountRecord {
+                                    id: id.clone(),
+                                    user_id: credentials.user_id.trim().to_owned(),
+                                    profile,
+                                    region: credentials.region,
+                                    label: String::new(),
+                                    avatar_path: None,
+                                };
+                                if let Some(existing) =
+                                    index.accounts.iter_mut().find(|r| r.id == id)
+                                {
+                                    existing.user_id = record.user_id.clone();
+                                    existing.profile = profile;
+                                    existing.region = credentials.region;
+                                } else {
+                                    index.accounts.push(record.clone());
+                                }
+                                index.active_id = Some(id);
+                                if let Err(err) = self.save_index(&index) {
+                                    rollback_swap(&backup_dir);
+                                    Err(err)
+                                } else {
+                                    on_committed(&mut guard, &record, &account);
+                                    Ok(Some((record, account, backup_dir)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        match commit_res {
+            Ok(Some((record, account, backup_dir))) => {
+                if let Some(backup) = backup_dir {
+                    let _ = std::fs::remove_dir_all(&backup);
+                }
+                Ok(Some((record, account)))
+            }
+            Ok(None) => {
+                let _ = tokio::fs::remove_dir_all(staging_dir).await;
+                Ok(None)
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_dir_all(staging_dir).await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn load_active(&self) -> Result<Option<(AccountRecord, Account)>> {
@@ -1042,6 +1217,15 @@ impl AccountStore {
         let dir = self.account_dir(id)?;
         let mut index = self.load_index()?;
         let before = index.accounts.len();
+        ensure!(
+            index.accounts.iter().any(|r| r.id == id),
+            "account record not found: {id}"
+        );
+        // Remove credential directory BEFORE updating `index.json` so a failed
+        // directory deletion leaves the record retryable (M-20).
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).context("failed to remove account directory")?;
+        }
         index.accounts.retain(|r| r.id != id);
         ensure!(
             index.accounts.len() < before,
@@ -1050,16 +1234,17 @@ impl AccountStore {
         if index.active_id.as_deref() == Some(id) {
             // Logging out must not silently switch to another stored
             // account; stay logged out until the user signs in again.
-            // Only this account's directory is removed below — the shared
+            // Only this account's directory is removed above — the shared
             // `install-id` (stable device ID, #21) is left untouched.
             index.active_id = None;
         }
         self.save_index(&index)?;
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).context("failed to remove account directory")?;
-        }
         Ok(())
     }
+}
+
+fn commit_account_directory(account: &mut Account, target_dir: &Path) {
+    account.directory = target_dir.to_path_buf();
 }
 
 /// RAII guard removing a temporary login staging directory on drop unless disarmed.
@@ -1104,7 +1289,7 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-fn cleanup_stale_staging_dirs_in(staging_root: &Path) -> usize {
+fn cleanup_stale_staging_dirs_in(staging_root: &Path, min_age: Duration) -> usize {
     let Ok(root_meta) = std::fs::symlink_metadata(staging_root) else {
         return 0;
     };
@@ -1114,6 +1299,7 @@ fn cleanup_stale_staging_dirs_in(staging_root: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(staging_root) else {
         return 0;
     };
+    let now = std::time::SystemTime::now();
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -1130,6 +1316,16 @@ fn cleanup_stale_staging_dirs_in(staging_root: &Path) -> usize {
         if is_symlink_or_reparse(&meta) || !meta.is_dir() {
             continue;
         }
+        // Protect in-flight QR login staging directories (and future mtimes on
+        // clock rollback) from concurrent startup cleanup (M-23).
+        if !min_age.is_zero() {
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if !now.duration_since(modified).is_ok_and(|age| age >= min_age) {
+                continue;
+            }
+        }
         if std::fs::remove_dir_all(&path).is_ok() {
             removed += 1;
         }
@@ -1137,9 +1333,82 @@ fn cleanup_stale_staging_dirs_in(staging_root: &Path) -> usize {
     removed
 }
 
-/// Removes orphaned login staging directories under `<accounts_dir>/.staging`.
+/// Recover any `.<id>.bak.<uuid>` backup left behind by a crash during
+/// `complete_login_if`'s directory swap, or clean stale backups once `<id>`
+/// exists and the backup is older than `min_age` (M-19).
+fn recover_interrupted_swaps_in(accounts_root: &Path, min_age: Duration) -> usize {
+    let Ok(root_meta) = std::fs::symlink_metadata(accounts_root) else {
+        return 0;
+    };
+    if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(accounts_root) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut handled = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix('.') else {
+            continue;
+        };
+        let Some((id, suffix)) = rest.split_once(".bak.") else {
+            continue;
+        };
+        if validate_account_id(id).is_err() || uuid::Uuid::parse_str(suffix).is_err() {
+            continue;
+        }
+        let bak_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&bak_path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let target_dir = accounts_root.join(id);
+        if !target_dir.exists() {
+            if let Err(err) = std::fs::rename(&bak_path, &target_dir) {
+                tracing::warn!(
+                    "failed to recover interrupted account swap {} -> {}: {err}",
+                    bak_path.display(),
+                    target_dir.display()
+                );
+            } else {
+                tracing::info!(
+                    "recovered interrupted account swap {} -> {}",
+                    bak_path.display(),
+                    target_dir.display()
+                );
+                handled += 1;
+            }
+        } else if let Ok(modified) = meta.modified()
+            && now.duration_since(modified).is_ok_and(|age| age >= min_age)
+            && std::fs::remove_dir_all(&bak_path).is_ok()
+        {
+            handled += 1;
+        }
+    }
+    handled
+}
+
+/// Recover any interrupted `.<id>.bak.<uuid>` account swaps immediately
+/// (called synchronously before `AccountStore::load_active()` at startup, M-19).
+pub fn recover_interrupted_swaps() -> usize {
+    let root = crate::paths::accounts_dir();
+    recover_interrupted_swaps_in(&root, Duration::from_secs(3600))
+}
+
+/// Removes orphaned login staging directories under `<accounts_dir>/.staging`
+/// and recovers any interrupted `.<id>.bak.<uuid>` account swaps (M-19, M-23).
 pub fn cleanup_stale_staging_dirs() -> usize {
-    cleanup_stale_staging_dirs_in(&crate::paths::accounts_dir().join(".staging"))
+    let root = crate::paths::accounts_dir();
+    let min_age = Duration::from_secs(3600);
+    let recovered = recover_interrupted_swaps_in(&root, min_age);
+    recovered + cleanup_stale_staging_dirs_in(&root.join(".staging"), min_age)
 }
 
 fn validate_account_id(id: &str) -> Result<()> {
@@ -1199,7 +1468,10 @@ mod tests {
             p
         };
         assert!(kept_path.exists());
-        assert_eq!(cleanup_stale_staging_dirs_in(&root.join(".staging")), 1);
+        assert_eq!(
+            cleanup_stale_staging_dirs_in(&root.join(".staging"), Duration::ZERO),
+            1
+        );
         assert!(!kept_path.exists());
 
         let _ = std::fs::remove_dir_all(&root);

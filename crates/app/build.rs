@@ -18,9 +18,50 @@ fn rc_path(path: &Path) -> String {
 fn emit_build_sha() {
     let repo_root =
         Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("../..");
-    let git_head = repo_root.join(".git").join("HEAD");
-    if git_head.exists() {
-        println!("cargo:rerun-if-changed={}", git_head.display());
+    // Support both normal `.git/` directories and worktree `.git` files, and
+    // watch the branch ref + `packed-refs` so incremental builds refresh the SHA (L-04).
+    let dot_git = repo_root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        Some(dot_git)
+    } else if dot_git.is_file() {
+        std::fs::read_to_string(&dot_git)
+            .ok()
+            .and_then(|s| s.strip_prefix("gitdir:").map(|p| repo_root.join(p.trim())))
+    } else {
+        None
+    };
+    if let Some(git_dir) = git_dir {
+        // Resolve `commondir` for linked worktrees so branch refs and
+        // `packed-refs` are watched in the shared repository directory (L-04).
+        let commondir_file = git_dir.join("commondir");
+        let common_dir = std::fs::read_to_string(&commondir_file)
+            .ok()
+            .map(|s| git_dir.join(s.trim()))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| git_dir.clone());
+        let head = git_dir.join("HEAD");
+        if head.exists() {
+            println!("cargo:rerun-if-changed={}", head.display());
+            if let Ok(contents) = std::fs::read_to_string(&head)
+                && let Some(ref_rel) = contents.trim().strip_prefix("ref:")
+            {
+                let ref_rel = ref_rel.trim();
+                let ref_in_git = git_dir.join(ref_rel);
+                let ref_in_common = common_dir.join(ref_rel);
+                if ref_in_git.exists() {
+                    println!("cargo:rerun-if-changed={}", ref_in_git.display());
+                } else if ref_in_common.exists() {
+                    println!("cargo:rerun-if-changed={}", ref_in_common.display());
+                }
+            }
+        }
+        let packed_in_git = git_dir.join("packed-refs");
+        let packed_in_common = common_dir.join("packed-refs");
+        if packed_in_git.exists() {
+            println!("cargo:rerun-if-changed={}", packed_in_git.display());
+        } else if packed_in_common.exists() {
+            println!("cargo:rerun-if-changed={}", packed_in_common.display());
+        }
     }
     let sha = std::process::Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])

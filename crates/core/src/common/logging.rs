@@ -167,13 +167,14 @@ pub fn init_logging(level: &str) {
     init_logging_for("daemon", level);
 }
 
-/// Initializes structured rotating logs scoped by process role (`daemon`, `ui`, `cli`)
-/// so concurrent processes never contend on the same rotating file handle on Windows.
+/// Initializes structured rotating logs scoped by process role
+/// (`daemon`, `ui`, `ui-send`, `ui-update`, `cli`) so concurrent processes
+/// never contend on the same rotating file handle on Windows (M-22).
 pub fn init_logging_for(role: &str, level: &str) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
     let safe_role = match role {
-        "daemon" | "ui" | "cli" => role,
+        "daemon" | "ui" | "ui-send" | "ui-update" | "cli" => role,
         _ => "app",
     };
     let log_dir = crate::paths::try_logs_dir().ok();

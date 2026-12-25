@@ -495,13 +495,17 @@ impl PhysicalActor {
                     match sdk::decode_quick_peer_port(&request) {
                         Ok((id, key)) => {
                             // Deferred quick_peer_port: authenticated origin,
-                            // as in respond_request.
-                            if let Err(error) = self.respond_peer_port(&mut c, id, &key, true).await
-                            {
-                                tracing::warn!(
-                                    target: "session",
-                                    "[session] quick_peer_port LAN fallback failed full={full}: {error:#}"
-                                );
+                            // as in respond_request. Grant idle-timeout grace
+                            // only after all fallback guards pass and the port
+                            // response succeeds (never on no-op branches).
+                            match self.respond_peer_port(&mut c, id, &key, true).await {
+                                Ok(()) => self.grant_fallback_grace(),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        target: "session",
+                                        "[session] quick_peer_port LAN fallback failed full={full}: {error:#}"
+                                    );
+                                }
                             }
                         }
                         Err(error) => {

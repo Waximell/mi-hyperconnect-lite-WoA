@@ -38,6 +38,7 @@ pub(super) const UPGRADE_CLIENT_DEADLINE: Duration = Duration::from_secs(30);
 /// within `UPGRADE_CLIENT_DEADLINE`.
 pub(super) const UPGRADE_LAN_FALLBACK_DEADLINE: Duration = Duration::from_secs(24);
 const ACCEPTED_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const FALLBACK_GRACE_DURATION: Duration = Duration::from_secs(10);
 const ACTOR_TICK_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Wrapper signaling a fatal pre-auth `NETWORKING` handshake failure (such as
@@ -153,6 +154,7 @@ struct LogicalConnection {
     upgrade: UpgradeState,
     quick_request: Option<Vec<u8>>,
     quick_peer_port: Option<Vec<u8>>,
+    service_request_sent: bool,
     service_responded: bool,
     sdk_port: Option<u16>,
     timeout_ms: u64,
@@ -175,6 +177,7 @@ struct LogicalConnection {
     channel_generation: Option<u64>,
     channel_ready: bool,
     closing: bool,
+    closing_since: Option<Instant>,
 }
 
 pub(super) struct LogicalConnectionInit {
@@ -199,6 +202,7 @@ impl LogicalConnection {
             upgrade: UpgradeState::None,
             quick_request: init.quick_request,
             quick_peer_port: None,
+            service_request_sent: false,
             service_responded: false,
             sdk_port: None,
             timeout_ms: init.timeout_ms,
@@ -224,6 +228,7 @@ impl LogicalConnection {
             channel_generation: None,
             channel_ready: false,
             closing: false,
+            closing_since: None,
         }
     }
 }
@@ -268,6 +273,7 @@ pub(super) struct PhysicalActor {
     closing: Option<(Instant, oneshot::Sender<Result<()>>, bool)>,
     error_tracker: LinkErrorTracker,
     next_channel_generation: u64,
+    next_auth_exchange_id: u64,
     fallback_grace_until: Option<Instant>,
     heartbeat_queue_failures: [u64; 2],
     last_mesh_clamp_count: u64,
@@ -313,6 +319,7 @@ impl PhysicalActor {
             closing: None,
             error_tracker: LinkErrorTracker::default(),
             next_channel_generation: 1,
+            next_auth_exchange_id: 1,
             fallback_grace_until: None,
             heartbeat_queue_failures: [0, 0],
             last_mesh_clamp_count: crate::protocol::wire::mesh_clamp_count(),
@@ -354,6 +361,16 @@ impl PhysicalActor {
 }
 
 impl PhysicalActor {
+    pub(super) fn next_auth_exchange_kind(&mut self) -> u64 {
+        let id = self.next_auth_exchange_id;
+        self.next_auth_exchange_id = self.next_auth_exchange_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(super) fn grant_fallback_grace(&mut self) {
+        self.fallback_grace_until = Some(Instant::now() + FALLBACK_GRACE_DURATION);
+    }
+
     fn link_is_authenticated(&self, physical_id: u8) -> bool {
         self.connections
             .values()
@@ -464,8 +481,6 @@ impl PhysicalActor {
                                 full,
                                 "P2P Physical attachment timed out or cancelled".into(),
                             );
-                            self.fallback_grace_until =
-                                Some(Instant::now() + Duration::from_secs(10));
                             self.fallback_quick_peer_port_to_lan(full).await;
                         }
                         self.reap_stale_logicals().await;
@@ -759,14 +774,27 @@ impl PhysicalActor {
             .connections
             .iter()
             .filter_map(|(&full, c)| {
-                let is_unauth_inbound = !c.outgoing && !c.auth.complete();
-                if !is_unauth_inbound {
+                let is_stale_closing = c
+                    .closing_since
+                    .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(2));
+                if is_stale_closing {
+                    return Some(full);
+                }
+                // Evict BOTH expired inbound AND outgoing unauthenticated logicals
+                // so unresponsive peers can never exhaust the 1..127 slot table (M-01, M-02).
+                let is_unauth = !c.auth.complete();
+                if !is_unauth {
                     return None;
                 }
-                let ttl = if c.timeout_ms == 0 {
+                let base_ttl = if c.timeout_ms == 0 {
                     DEFAULT_UNAUTH_DEADLINE
                 } else {
                     Duration::from_millis(c.timeout_ms.clamp(5_000, 30_000))
+                };
+                let ttl = if c.outgoing {
+                    base_ttl + Duration::from_secs(2)
+                } else {
+                    base_ttl
                 };
                 (now.saturating_duration_since(c.created_at) >= ttl).then_some(full)
             })

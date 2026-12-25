@@ -112,9 +112,21 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
         let file = dir.join("mi-hyperconnect.desktop");
         if enabled {
             std::fs::create_dir_all(&dir)?;
+            // Escape per XDG Desktop Entry Exec quoting rules (N-05).
+            let raw = exe.display().to_string();
+            let mut escaped = String::with_capacity(raw.len());
+            for ch in raw.chars() {
+                match ch {
+                    '\\' => escaped.push_str("\\\\"),
+                    '"' => escaped.push_str("\\\""),
+                    '`' => escaped.push_str("\\`"),
+                    '$' => escaped.push_str("\\$"),
+                    '%' => escaped.push_str("%%"),
+                    other => escaped.push(other),
+                }
+            }
             let content = format!(
-                "[Desktop Entry]\nType=Application\nName=Mi HyperConnect Lite\nExec=\"{}\" --daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=false\n",
-                exe.display()
+                "[Desktop Entry]\nType=Application\nName=Mi HyperConnect Lite\nExec=\"{escaped}\" --daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=false\n"
             );
             std::fs::write(file, content)?;
         } else if file.exists() {

@@ -389,10 +389,17 @@ impl PhysicalActor {
                 if connection.outgoing && connection.phase == 0 && !connection.auth.complete() =>
             {
                 let notify = connection.auth.client_notify();
+                let exch_kind = self.next_auth_exchange_kind();
+                tracing::info!(
+                    target: "session",
+                    "[session] outbound PairClient Auth full={full} service={} exch_kind={exch_kind} trust={}",
+                    connection.service,
+                    connection.trust
+                );
                 self.send_inner(
                     connection,
                     &LogicalBody::Auth(AuthExchange {
-                        kind: Some(1),
+                        kind: Some(exch_kind),
                         payload: Some(notify),
                     }),
                     false,
@@ -401,6 +408,33 @@ impl PhysicalActor {
             }
             LogicalBody::Auth(exchange) => {
                 if connection.auth.complete() {
+                    if connection.outgoing && !connection.service_request_sent {
+                        let upgrade_query = connection.upgrade.query().map(<[u8]>::to_vec);
+                        let requested_medium =
+                            upgrade_query.as_deref().and_then(upgrade::query_medium);
+                        let request = make_service_request(
+                            connection.service.clone(),
+                            connection.user_data.clone(),
+                            connection.trust,
+                            connection.timeout_ms,
+                            requested_medium,
+                        );
+                        self.send_inner(
+                            connection,
+                            &LogicalBody::ServiceRequest {
+                                request,
+                                upgrade_query,
+                            },
+                            true,
+                        )?;
+                        connection.service_request_sent = true;
+                        tracing::info!(
+                            target: "session",
+                            "[session] retried ServiceRequest after post-auth Auth frame full={full} service={}",
+                            connection.service
+                        );
+                        return Ok(true);
+                    }
                     tracing::warn!(
                         target: "session",
                         "[session] ignored post-auth Auth frame full={full} service={}",
@@ -617,6 +651,7 @@ impl PhysicalActor {
                 },
                 true,
             )?;
+            connection.service_request_sent = true;
         } else if let Some(request) = connection
             .auth
             .take_private_data()
@@ -695,13 +730,14 @@ impl PhysicalActor {
                 return Ok(false);
             }
             if connection.service == NETWORKING {
+                if let Some(ready) = self.ready.take() {
+                    let _ = ready.send(Err(anyhow::anyhow!("phone rejected Networking: {status}")));
+                }
                 anyhow::bail!("phone rejected Networking: {status}");
             }
             return Ok(false);
         }
-        connection.service_responded = true;
         if connection.upgrade.is_client() {
-            connection.phase = 3;
             if let Some(frame) = upgrade {
                 ensure!(
                     encrypted && connection.auth.complete(),
@@ -715,6 +751,8 @@ impl PhysicalActor {
                     &frame,
                 );
             }
+            connection.service_responded = true;
+            connection.phase = 3;
             self.phase(&format!(
                 "upgrade Logical service accepted, awaiting secondary link attachment full={full}"
             ));
@@ -732,6 +770,10 @@ impl PhysicalActor {
             self.start_sdk(connection)?;
             self.schedule_sdk_retry(connection.full);
         }
+        // Mark `service_responded` only AFTER `ack_ok` AND post-ack setup
+        // (`networking_sync` / `start_sdk`) succeed so a transient failure lets
+        // the peer's retried ServiceResponse advance the handshake (M-03).
+        connection.service_responded = true;
         connection.phase = 3;
         Ok(true)
     }
@@ -788,6 +830,7 @@ impl PhysicalActor {
                         let (id, key) = sdk::decode_quick_peer_port(&request)?;
                         // Deferred quick_peer_port: authenticated (encrypted) origin.
                         self.respond_peer_port(connection, id, &key, true).await?;
+                        self.grant_fallback_grace();
                     }
                     return Ok(true);
                 }

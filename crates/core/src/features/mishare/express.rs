@@ -50,6 +50,26 @@ impl MiShare {
         let initial_link = express::initial_link();
         // Overlap SHA-256 manifest hashing with MiExpress control-channel & TCP handshake
         // so large files start transferring with minimal pre-send delay.
+        struct ChannelCloseGuard(Option<Channel>);
+        impl ChannelCloseGuard {
+            fn new(ch: Channel) -> Self {
+                Self(Some(ch))
+            }
+            fn disarm(&mut self) -> Option<Channel> {
+                self.0.take()
+            }
+        }
+        impl Drop for ChannelCloseGuard {
+            fn drop(&mut self) {
+                if let Some(ch) = self.0.take()
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    handle.spawn(async move {
+                        let _ = ch.close().await;
+                    });
+                }
+            }
+        }
         let open_and_handshake = async {
             let channel = tokio::select! {
                 biased;
@@ -61,6 +81,9 @@ impl MiShare {
                     &initial_link,
                 ) => result?,
             };
+            // Guard closes the channel if `try_join!` short-circuits on a
+            // `prepare_outgoing` error or if this future is dropped (M-17).
+            let mut close_guard = ChannelCloseGuard::new(channel.clone());
             tracing::info!(
                 "[mishare send] session={} MiExpress control channel ready link={} channel={} elapsed_ms={}",
                 self.session.log_id(),
@@ -69,27 +92,17 @@ impl MiShare {
                 start.elapsed().as_millis()
             );
             let mut control = Control::new(channel.clone());
-            match control
+            let data = control
                 .connect_data(channel.local_ip(), channel.peer_ip(), context)
-                .await
-            {
-                Ok(data) => Ok((channel, control, data)),
-                Err(err) => {
-                    let _ = channel.close().await;
-                    Err(err)
-                }
-            }
+                .await?;
+            let _ = close_guard.disarm();
+            Ok((channel, control, data))
         };
         let prepare_fut = prepare_outgoing(paths, &self.device_name, context);
+        // Short-circuit immediately on either local prepare error or handshake
+        // error so local stat/read failures are never masked by timeouts (M-17).
         let (outgoing, (channel, mut control, mut data)) =
-            match tokio::join!(prepare_fut, open_and_handshake) {
-                (Ok(out), Ok(conn)) => (out, conn),
-                (Err(e), Ok((channel, _, _))) => {
-                    let _ = channel.close().await;
-                    return Err(e);
-                }
-                (_, Err(e)) => return Err(e),
-            };
+            tokio::try_join!(prepare_fut, open_and_handshake)?;
         if let Err(error) = context.check_cancel() {
             let _ = channel.close().await;
             return Err(error);
@@ -218,6 +231,7 @@ async fn send_files(
     }
     .await;
     if result.is_err() {
+        data.abort_all();
         let cancel = mishare::cancel_request(outgoing.request_id);
         let _ = tokio::time::timeout(Duration::from_secs(1), control.send_bytes(&cancel)).await;
     }
@@ -471,23 +485,41 @@ enum LaneMsg {
 
 struct DataSockets {
     lanes: Vec<tokio::sync::mpsc::Sender<LaneMsg>>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    handles: Vec<tokio::task::JoinHandle<()>>,
     failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     first_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     next: usize,
 }
 
+impl Drop for DataSockets {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
 impl DataSockets {
+    fn abort_all(&mut self) {
+        let _ = self.cancel_tx.send_replace(true);
+        for h in self.handles.drain(..) {
+            h.abort();
+        }
+    }
+
     fn new(key: [u8; 16], sockets: Vec<TcpStream>) -> Result<Self> {
         let cipher = std::sync::Arc::new(express::new_cipher(&key)?);
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let first_error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let mut lanes = Vec::with_capacity(sockets.len());
+        let mut handles = Vec::with_capacity(sockets.len());
         for mut socket in sockets {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<LaneMsg>(4);
             let cipher_c = cipher.clone();
             let failed_c = failed.clone();
             let err_c = first_error.clone();
-            tokio::spawn(async move {
+            let mut cancel_c = cancel_rx.clone();
+            let handle = tokio::spawn(async move {
                 let mut last_err: Option<anyhow::Error> = None;
                 let record_failure =
                     |err: anyhow::Error,
@@ -503,7 +535,18 @@ impl DataSockets {
                         failed_flag.store(true, std::sync::atomic::Ordering::Release);
                         *last = Some(err);
                     };
-                while let Some(msg) = rx.recv().await {
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        _ = cancel_c.changed() => break,
+                        m = rx.recv() => match m {
+                            Some(m) => m,
+                            None => break,
+                        },
+                    };
+                    if *cancel_c.borrow() {
+                        break;
+                    }
                     match msg {
                         LaneMsg::Chunk { id, offset, data } => {
                             if last_err.is_some()
@@ -520,8 +563,12 @@ impl DataSockets {
                                         break;
                                     }
                                 };
-                            match tokio::time::timeout(SETUP_TIMEOUT, socket.write_all(&pkt)).await
-                            {
+                            let write_res = tokio::select! {
+                                biased;
+                                _ = cancel_c.changed() => break,
+                                res = tokio::time::timeout(SETUP_TIMEOUT, socket.write_all(&pkt)) => res,
+                            };
+                            match write_res {
                                 Ok(Ok(())) => {}
                                 Ok(Err(e)) => {
                                     record_failure(
@@ -562,10 +609,13 @@ impl DataSockets {
                     failed_c.store(true, std::sync::atomic::Ordering::Release);
                 }
             });
+            handles.push(handle);
             lanes.push(tx);
         }
         Ok(Self {
             lanes,
+            cancel_tx,
+            handles,
             failed,
             first_error,
             next: 0,
