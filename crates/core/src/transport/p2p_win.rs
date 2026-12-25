@@ -341,6 +341,13 @@ mod imp {
             params: *const WlanConnectionParameters,
             reserved: *mut core::ffi::c_void,
         ) -> u32;
+        fn WlanScan(
+            client_handle: isize,
+            interface_guid: *const Guid,
+            dot11_ssid: *const core::ffi::c_void,
+            ie_data: *const core::ffi::c_void,
+            reserved: *mut core::ffi::c_void,
+        ) -> u32;
         fn WlanDisconnect(
             client_handle: isize,
             interface_guid: *const Guid,
@@ -548,6 +555,20 @@ mod imp {
                 )
             };
             if rc == 0 { Ok(()) } else { Err((rc, reason)) }
+        }
+
+        fn scan(&self) -> u32 {
+            // SAFETY: `self.handle` and `self.guid` remain valid while `&self` is borrowed;
+            // optional SSID/IE/reserved pointers are null as allowed by `WlanScan`.
+            unsafe {
+                WlanScan(
+                    self.handle,
+                    &self.guid,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                )
+            }
         }
 
         fn connect_profile(&self, name: &str) -> u32 {
@@ -1156,6 +1177,7 @@ mod imp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn join_softap_blocking(
         iface: &str,
         ssid: &str,
@@ -1164,6 +1186,7 @@ mod imp {
         kcp_port: u16,
         client_ip: Option<Ipv4Addr>,
         deadline: Instant,
+        cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<(Ipv4Addr, P2pProfileGuard)> {
         ensure!(
             !ssid.is_empty() && ssid.len() <= 32,
@@ -1198,10 +1221,15 @@ mod imp {
                         cleaned: false,
                     };
                     let mut connected_issued = false;
+                    let mut scanned_once = false;
                     let mut last_connect_try = Instant::now() - Duration::from_secs(5);
                     let mut logged_settle = false;
                     let is_standard_p2p = kcp_ip.octets()[..3] == [192, 168, 49];
                     while Instant::now() < deadline {
+                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            guard.cleanup();
+                            bail!("P2P join cancelled because session closed");
+                        }
                         let candidate_ip = if is_standard_p2p || connected_issued {
                             find_p2p_local_ip(iface, kcp_ip, client_ip)
                         } else {
@@ -1238,6 +1266,22 @@ mod imp {
                             Duration::from_millis(200)
                         };
                         if !connected_issued || last_connect_try.elapsed() >= retry_after {
+                            if !scanned_once {
+                                let scan_rc = wlan.scan();
+                                tracing::debug!(
+                                    "[p2p] triggered WlanScan before connect on {iface} (rc={scan_rc})"
+                                );
+                                if scan_rc == 0 {
+                                    scanned_once = true;
+                                }
+                                for _ in 0..7 {
+                                    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                        guard.cleanup();
+                                        bail!("P2P join cancelled because session closed");
+                                    }
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                            }
                             let rc = wlan.connect_profile(&profile_name);
                             last_connect_try = Instant::now();
                             if rc == 0 {
@@ -1316,6 +1360,10 @@ mod imp {
         let mut logged_settle = false;
         let is_standard_p2p = kcp_ip.octets()[..3] == [192, 168, 49];
         while Instant::now() < deadline {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                guard.cleanup();
+                bail!("P2P join cancelled because session closed");
+            }
             let candidate_ip = if is_standard_p2p || connected_issued {
                 find_p2p_local_ip(iface, kcp_ip, client_ip)
             } else {
@@ -1422,9 +1470,18 @@ mod imp {
 
         // Move `busy_guard` and `join_slot` into the blocking task so cancelling `handle_offer`
         // cannot release `JOIN_IN_PROGRESS` while `join_softap_blocking` is still executing.
-        let (local_ip, mut lease) = tokio::task::spawn_blocking(move || {
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = cancel_flag.clone();
+        let mut join_handle = tokio::task::spawn_blocking(move || {
             let res = join_softap_blocking(
-                &iface, &ssid, &password, kcp_ip, kcp_port, client_ip, deadline,
+                &iface,
+                &ssid,
+                &password,
+                kcp_ip,
+                kcp_port,
+                client_ip,
+                deadline,
+                &cancel_worker,
             );
             res.map(|(ip, guard)| {
                 (
@@ -1436,9 +1493,30 @@ mod imp {
                     },
                 )
             })
-        })
-        .await
-        .context("P2P join worker panicked")??;
+        });
+        let (local_ip, mut lease) = loop {
+            tokio::select! {
+                joined = &mut join_handle => {
+                    break joined.context("P2P join worker panicked")??;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                    if session.is_closed() {
+                        cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = session.cancel_link_upgrade(full).await;
+                        // Wait for blocking cleanup so Wi-Fi is restored before returning.
+                        let joined = join_handle.await.context("P2P join worker panicked")?;
+                        if let Ok((_, mut lease)) = joined {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                lease.guard.cleanup();
+                                drop(lease);
+                            })
+                            .await;
+                        }
+                        bail!("P2P join cancelled because session closed");
+                    }
+                }
+            }
+        };
 
         let peer_addr = SocketAddr::from((kcp_ip, kcp_port));
         let socket = match bind_and_connect_p2p_socket(local_ip, peer_addr, deadline).await {

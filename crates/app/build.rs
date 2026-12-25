@@ -1,26 +1,103 @@
+//! Embed the application icon (GNU) and the PerMonitorV2 DPI manifest
+//! (MSVC + GNU) into the Windows binary. No new build dependencies:
+//! MSVC uses linker manifest embedding, GNU uses `windres`.
+
+use std::path::{Path, PathBuf};
+
+fn asset_path(name: &str) -> PathBuf {
+    Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join(name)
+}
+
+/// Forward-slash path string for embedding in a `.rc` file.
+fn rc_path(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+fn emit_build_sha() {
+    let repo_root =
+        Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("../..");
+    let git_head = repo_root.join(".git").join("HEAD");
+    if git_head.exists() {
+        println!("cargo:rerun-if-changed={}", git_head.display());
+    }
+    let sha = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(&repo_root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=MI_HC_BUILD_SHA={sha}");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
-    #[cfg(target_os = "windows")]
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
-        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
-        && std::path::Path::new("assets/app.ico").exists()
-    {
-        let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
-        let rc_path = format!("{out_dir}/app.rc");
-        let res_path = format!("{out_dir}/app_icon.o");
-        let ico_path = std::env::current_dir()
-            .expect("cwd")
-            .join("assets/app.ico")
-            .display()
-            .to_string()
-            .replace('\\', "/");
-        std::fs::write(&rc_path, format!("1 ICON \"{ico_path}\"\n")).expect("write rc");
-        if let Ok(status) = std::process::Command::new("windres")
-            .args([&rc_path, "-O", "coff", "-o", &res_path])
-            .status()
-            && status.success()
-        {
-            println!("cargo:rustc-link-arg={res_path}");
+    println!("cargo:rerun-if-changed=assets/app.manifest");
+    emit_build_sha();
+
+    // Note: `cfg(target_os)` in a build script describes the *host*, so gate
+    // on the target env vars instead (also enables Linux -> Windows cross).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let manifest = asset_path("app.manifest");
+    let has_manifest = manifest.exists();
+
+    match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => {
+            if has_manifest {
+                // link.exe merges this into the generated manifest.
+                println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+                println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+            }
         }
+        Ok("gnu") => {
+            let ico = asset_path("app.ico");
+            let mut rc = String::new();
+            if ico.exists() {
+                rc.push_str(&format!("1 ICON \"{}\"\n", rc_path(&ico)));
+            }
+            if has_manifest {
+                // CREATEPROCESS_MANIFEST_RESOURCE_ID (1), RT_MANIFEST (24).
+                rc.push_str(&format!("1 24 \"{}\"\n", rc_path(&manifest)));
+            }
+            if rc.is_empty() {
+                return;
+            }
+            let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+            let rc_path = format!("{out_dir}/app.rc");
+            let res_path = format!("{out_dir}/app_res.o");
+            std::fs::write(&rc_path, rc).expect("write rc");
+
+            // Prefer the target-prefixed windres (Linux cross builds), fall
+            // back to a plain `windres` (MSYS2/MinGW on Windows).
+            let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+            let prefixed = format!("{arch}-w64-mingw32-windres");
+            let mut last_err = String::new();
+            for tool in [prefixed.as_str(), "windres"] {
+                match std::process::Command::new(tool)
+                    .args([&rc_path, "-O", "coff", "-o", &res_path])
+                    .status()
+                {
+                    Ok(status) if status.success() => {
+                        println!("cargo:rustc-link-arg={res_path}");
+                        return;
+                    }
+                    Ok(status) => last_err = format!("{tool} exited with {status}"),
+                    Err(e) => last_err = format!("{tool}: {e}"),
+                }
+            }
+            // Keep building (previous icon-only behaviour was silent), but
+            // make a missing manifest/icon visible instead of silent.
+            println!(
+                "cargo:warning=windres failed ({last_err}); app icon and PerMonitorV2 manifest will NOT be embedded"
+            );
+        }
+        _ => {}
     }
 }

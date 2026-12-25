@@ -2,8 +2,8 @@
 use super::{
     account::{Credentials, ServiceRegion},
     http::{
-        build_trusted_client, build_trusted_client_with_cookies, http_error, is_trusted_xiaomi_url,
-        json_response, read_bytes_limited, required,
+        build_trusted_client, build_trusted_client_with_cookies, http_error, http_error_stage,
+        is_trusted_xiaomi_url, json_response, json_response_stage, read_bytes_limited, required,
     },
 };
 use crate::{
@@ -135,13 +135,15 @@ impl QrLogin {
         let cookies = Arc::new(Jar::default());
         let client =
             build_trusted_client_with_cookies(Duration::from_secs(15), Some(cookies.clone()))?;
-        let initial = json_response(
+        let initial = json_response_stage(
+            "serviceLogin",
             client
                 .get("https://account.xiaomi.com/pass/serviceLogin")
+                .header("Accept", "application/json, text/plain, */*")
                 .query(&[("sid", sid), ("_json", "true")])
                 .send()
                 .await
-                .map_err(http_error)?,
+                .map_err(|e| http_error_stage("serviceLogin", e))?,
         )
         .await?;
         let mut params = Vec::new();
@@ -153,13 +155,15 @@ impl QrLogin {
             ("_locale", normalize_qr_locale(locale)),
             ("_hasLogo", "false".into()),
         ]);
-        let qr = json_response(
+        let qr = json_response_stage(
+            "loginUrl",
             client
                 .get("https://account.xiaomi.com/longPolling/loginUrl")
+                .header("Accept", "application/json, text/plain, */*")
                 .query(&params)
                 .send()
                 .await
-                .map_err(http_error)?,
+                .map_err(|e| http_error_stage("loginUrl", e))?,
         )
         .await?;
         ensure!(
@@ -184,9 +188,9 @@ impl QrLogin {
             .timeout(Duration::from_secs(15))
             .send()
             .await
-            .map_err(http_error)?
+            .map_err(|e| http_error_stage("qrImage", e))?
             .error_for_status()
-            .map_err(http_error)?;
+            .map_err(|e| http_error_stage("qrImage", e))?;
         let qr_bytes = read_bytes_limited(qr_resp).await?;
         save_private(&image_path, &qr_bytes).await?;
         let raw_timeout = qr["timeout"]
@@ -221,9 +225,9 @@ impl QrLogin {
                 .send()
                 .await
             {
-                Ok(response) => break json_response(response).await?,
+                Ok(response) => break json_response_stage("polling", response).await?,
                 Err(e) if e.is_timeout() => continue,
-                Err(e) => return Err(http_error(e)),
+                Err(e) => return Err(http_error_stage("polling", e)),
             }
         };
         ensure!(
@@ -244,29 +248,42 @@ impl QrLogin {
             is_trusted_xiaomi_url(location),
             "authorization callback URL is not a trusted HTTPS Xiaomi origin"
         );
-        let mut exchange = reqwest::Url::parse(location)?;
-        if self.sid != "miconnect" {
-            let nonce = authorized["nonce"]
-                .as_i64()
-                .or_else(|| authorized["nonce"].as_str().and_then(|v| v.parse().ok()))
-                .context("authorization response missing nonce")?;
-            let digest = Sha1::digest(format!("nonce={nonce}&{}", credentials.security).as_bytes());
-            let signature = STANDARD.encode(digest);
-            exchange
-                .query_pairs_mut()
-                .append_pair("clientSign", &signature)
-                .append_pair("_userIdNeedEncrypt", "true");
-        }
-        let final_url = self
+        let raw_exchange = reqwest::Url::parse(location)?;
+        let nonce_opt = authorized["nonce"]
+            .as_i64()
+            .or_else(|| authorized["nonce"].as_str().and_then(|v| v.parse().ok()));
+        let (primary_exchange, fallback_exchange) =
+            plan_callback_exchanges(&self.sid, &raw_exchange, nonce_opt, &credentials.security)?;
+        let mut exchange = primary_exchange;
+        let callback_resp = self
             .client
             .get(exchange.clone())
+            .header("Accept", "application/json, text/plain, */*")
             .send()
             .await
-            .map_err(http_error)?
-            .error_for_status()
-            .map_err(http_error)?
-            .url()
-            .clone();
+            .map_err(|e| http_error_stage("callback", e))?;
+        let final_url = if callback_resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(signed_url) = fallback_exchange
+        {
+            // Fallback for accounts/regions where Xiaomi requires clientSign even on `miconnect`.
+            exchange = signed_url;
+            self.client
+                .get(exchange.clone())
+                .header("Accept", "application/json, text/plain, */*")
+                .send()
+                .await
+                .map_err(|e| http_error_stage("callback-signed", e))?
+                .error_for_status()
+                .map_err(|e| http_error_stage("callback-signed", e))?
+                .url()
+                .clone()
+        } else {
+            callback_resp
+                .error_for_status()
+                .map_err(|e| http_error_stage("callback", e))?
+                .url()
+                .clone()
+        };
         let mut cookie_headers = Vec::new();
         for url in [
             exchange,
@@ -321,6 +338,44 @@ fn parse_user_id(value: &serde_json::Value) -> Result<String> {
     }
 }
 
+fn build_signed_callback_url(base: &reqwest::Url, nonce: i64, security: &str) -> reqwest::Url {
+    let mut u = base.clone();
+    let has_client_sign = base.query_pairs().any(|(k, _)| k == "clientSign");
+    let has_encrypt_flag = base.query_pairs().any(|(k, _)| k == "_userIdNeedEncrypt");
+    if !has_client_sign {
+        let digest = Sha1::digest(format!("nonce={nonce}&{security}").as_bytes());
+        let signature = STANDARD.encode(digest);
+        u.query_pairs_mut().append_pair("clientSign", &signature);
+    }
+    if !has_encrypt_flag {
+        u.query_pairs_mut()
+            .append_pair("_userIdNeedEncrypt", "true");
+    }
+    u
+}
+
+fn plan_callback_exchanges(
+    sid: &str,
+    raw_exchange: &reqwest::Url,
+    nonce_opt: Option<i64>,
+    security: &str,
+) -> Result<(reqwest::Url, Option<reqwest::Url>)> {
+    if sid != "miconnect" {
+        let nonce = nonce_opt.context("authorization response missing nonce")?;
+        return Ok((
+            build_signed_callback_url(raw_exchange, nonce, security),
+            None,
+        ));
+    }
+    let already_signed = raw_exchange.query_pairs().any(|(k, _)| k == "clientSign");
+    let fallback = if already_signed {
+        None
+    } else {
+        nonce_opt.map(|nonce| build_signed_callback_url(raw_exchange, nonce, security))
+    };
+    Ok((raw_exchange.clone(), fallback))
+}
+
 fn service_token(sid: &str, headers: &[String]) -> Option<String> {
     let specific_name = format!("{sid}_serviceToken");
     let (mut specific, mut generic) = (None, None);
@@ -340,7 +395,7 @@ fn service_token(sid: &str, headers: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_user_id;
+    use super::{build_signed_callback_url, parse_user_id, plan_callback_exchanges};
     use serde_json::json;
 
     #[test]
@@ -366,5 +421,35 @@ mod tests {
                 "expected invalid userId to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn callback_signing_never_duplicates_client_sign() {
+        let mut raw = reqwest::Url::parse("https://idm.api.io.mi.com/").unwrap();
+        raw.set_path("/sts");
+        raw.query_pairs_mut().append_pair("ticket", "abc");
+        let signed = build_signed_callback_url(&raw, 42, "secret");
+        let sign_count = signed
+            .query_pairs()
+            .filter(|(k, _)| k == "clientSign")
+            .count();
+        assert_eq!(sign_count, 1);
+        assert!(
+            signed
+                .query_pairs()
+                .any(|(k, v)| k == "_userIdNeedEncrypt" && v == "true")
+        );
+
+        // Already signed URL must not get a second clientSign or retry fallback.
+        let (primary, fallback) =
+            plan_callback_exchanges("miconnect", &signed, Some(42), "secret").unwrap();
+        assert_eq!(primary, signed);
+        assert!(fallback.is_none());
+
+        // Unsigned miconnect URL with nonce schedules signed fallback.
+        let (primary, fallback) =
+            plan_callback_exchanges("miconnect", &raw, Some(42), "secret").unwrap();
+        assert_eq!(primary, raw);
+        assert_eq!(fallback, Some(signed));
     }
 }

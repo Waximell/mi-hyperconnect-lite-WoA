@@ -1,5 +1,51 @@
 # Changelog
 
+## v2.4.4 (2026-12-25)
+
+**修复 takeover 单目标强杀失效与中文路径乱码（I3-1/I3-2）· 补齐密钥更新 FIFO 双向一致与 P2P/LAN 10049–10051/10065 退避宽限（#22/#26）· 增强入站 UDP/TCP 超时与 `36018` 纯有线环境诊断提示（持续包含 PR #28 / Issue #23）**
+
+### 稳定性、并发与网络修复
+- **修复旧版本接管（takeover）单目标强杀失效与编码问题（`crates/app/src/ipc.rs`）**：弃用易被 PowerShell 单元素拍平的 `@(@(...))` 嵌套数组，改为逐目标独立 `try/catch` 语句，路径以 UTF-8 Base64 传递避免单引号/智能引号/中文解析异常；枚举进程时设置 UTF-8 输出编码并在按 PID 去重时优先保留 `daemon.ipc` 中的路径；`Stop-Process` 使用 `-ErrorAction Stop` 并区分日志输出 `STOPPED` / `MISMATCH` / `NOPATH` / `ERR`。
+- **补齐密钥同步 FIFO 顺序保证与防忙转（`crates/core/src/session/actor/sdk.rs`）**：`MediaActor::run` 启用 `biased;` 优先消费 `key_rx` 并用 `key_rx_open` 防止发送端关闭后忙转；在 `MediaCommand::Send`、心跳加密前以及 `kcp.receive()` 入站解密前均主动应用待处理密钥更新。
+- **扩展 UDP 瞬态错误容错并防止忙转（`crates/core/src/transport/lan.rs`、`crates/core/src/session/actor/sdk.rs`）**：`lan.rs` 与 `sdk.rs` 统一容错 `AddrNotAvailable` 与 `10049..=10051 | 10065`（收发端），并在 `recv` 瞬态错误分支增加短暂退避（前 5 次 `2ms`，之后 `15ms`）防止持续报错饿死 actor。
+- **补齐 P2P 升级宽限、fallback 保护与 `netsh` 取消（`crates/core/src/session/actor.rs`、`crates/core/src/transport/p2p_win.rs`）**：`idle_timeout` 宽限覆盖 `UpgradeState::Client`（join 阶段）并对推迟日志限频；新增 `fallback_grace_until`（10s）防止回退旧 LAN 后下一 tick 即超时退出；`netsh` 回退循环同步支持 `cancelled` 退出并优化 `WlanScan` 等待切片。
+
+### 诊断与体验改进
+- **入站 UDP 源 IP 丢包限频告警与超时精准提示（`crates/core/src/session/actor/sdk.rs`、`crates/app/src/daemon.rs`）**：严格保留 `peer_ip` 安全校验的同时新增限频 `warn` 记录预期与实际来源地址；区分提示入站 UDP（含可能为密钥不匹配）与入站 MiExpress TCP 连接超时排查项（防火墙、公用网络、AP 隔离、代理 TUN）。
+- **增强 `36018` 纯有线环境说明（`crates/app/src/diagnostics.rs`）**：明确提示若本机仅插有线以太网且无可用 Wi-Fi 网卡/无线开关已关，部分 HyperOS 机型会直接返回 `36018`。
+- **细节与脚本安全（`crates/app/src/ui.rs`、`scripts/windows-dist/scripts/config-firewall.ps1`）**：断连自动关窗增加 `daemon_close_requested` 锁存避免每帧重复触发；防火墙脚本非 `-Remove` 模式下先检查 `mi-hyperconnect.exe` 存在再删除旧规则。
+- **已包含合并的 PR #28（Issue #23，感谢 @SavingPot）**：Linux 下通过 `fontconfig` 加载 CJK 字体并校验 face index。
+
+### 测试补充
+- 新增 `ipc::force_stop_tests::build_force_stop_script_handles_single_target_and_special_quotes` 与 `session::actor::sdk::tests::should_accept_udp_source_filters_wrong_ip_and_port`，并扩展 `daemon::tests` 超时提示单测。
+
+---
+
+## v2.4.3 (2026-12-25)
+
+**合并 PR #28 修复 Linux 中文方框（Issue #23）· 修复托盘退出残留窗口（#25）、`update_key` 背压死锁、P2P 升级宽限与 `WlanScan`（#22/#26）· 补齐防火墙热点规则、稳定设备 ID（#21）、自安装原子回滚与多项审查修复**
+
+### 协议、网络与并发修复
+- **修复入站明文 `PeerPortRequest` 被拒与密钥同步竞态（Issue #20 / #2，`crates/core/src/session/actor/data.rs`、`logical.rs`、`channel.rs`、`sdk.rs`）**：认证完成后放行结构合法的入站明文 `PeerPortRequest`；重复请求仅在已加密帧时同步更新 `trans_key` 并通过独立 `watch` 通道投递至 `MediaActor`（避免普通发送队列背压堵死 session actor），回复入队失败不破坏旧密钥，明文重复请求绝不覆盖已认证密钥。
+- **P2P 升级宽限与 `WlanScan` 优化（Issue #22 / #26，`crates/core/src/session/actor.rs`、`transport/p2p_win.rs`）**：`upgrade` 进行期间豁免 primary `idle_timeout` 误杀；Windows P2P 加入前主动触发一次 `WlanScan` 避免盲连旧 BSS；会话关闭时立即置取消标志并中止等待、恢复原 Wi-Fi。
+- **防火墙热点规则与 CI 打包统一（Issue #2 / #20，`scripts/windows-dist/`、`scripts/package-release.ps1`、`.github/workflows/ci-release.yml`）**：`Public` 入站规则由 `192.168.49.0/24` 调整为 `LocalSubnet`（仍严格绑定 `-Program $exe`），并由 CI 与本地打包共享 `scripts/windows-dist/` 完整启动、防火墙与卸载脚本；CI 增加 Win/Linux `--version` 冒烟与 Tag 版本校验。
+- **接收文件生命周期与磁盘预检优化（`crates/core/src/features/mishare/receive.rs`）**：文件发布落盘后不再因后续尾块错误按路径回删；磁盘预检避免单文件 2× 冗余预留，TCP lane 等待时限提升至 `135s`。
+
+### 账号、更新与系统集成
+- **稳定设备 ID 与登录/退出事务加固（Issue #21，`crates/core/src/identity/account.rs`、`daemon.rs`）**：基于保留在账号目录外的 `install-id` 派生稳定 `device_id`（不同账号互不关联）；修复重登覆盖旧凭证与切账号退出复活旧账号问题，退出清理失败不再误报已清理。
+- **登录 HTTP 系统代理与 SOCKS 支持（Issue #5，`Cargo.toml`、`common/system_proxy.rs`、`identity/http.rs`、`identity/qr.rs`）**：复用 Windows 系统代理探测并启用 `rustls-tls-native-roots` 与 `socks`；补充 401 阶段信息、时钟/代理提示与 `callback-signed` 重试。
+- **更新自安装原子回滚与异步解压（`crates/core/src/updater.rs`、`ui.rs`）**：Windows 更新完成后支持「立即安装重启」，后台线程解压并验版本，采用精确路径/PID 停进程、`.bak` 备份替换与启动存活确认失败自动回滚；修复安装失败错误卡被成功卡遮蔽问题。
+- **开机自启对账与进程 takeover 校验（`daemon.rs`、`ipc.rs`）**：主守护进程启动时对账注册开机自启；`force_stop_windows_pids` 终止前二次核对目标进程映像路径防止 PID 复用误杀。
+- **剪贴板写入结果校验与旧缓存清理（`daemon.rs`）**：剪贴板写入系统成功后才提交去重值并发成功日志/弹窗；启动清理跳过符号链接清除旧版 `<uuid>/` 缓存。
+
+### 界面与跨平台体验
+- **Linux CJK 字体通过 `fontconfig` 加载并校验 face index（PR #28，Issue #23，感谢 @SavingPot）**：查询 `fc-match -s` 获取 `(path, index)`（正确选中 Noto Sans CJK OTC 的简体中文 face）并经 `ab_glyph` 校验字形，补齐 Arch/Fedora/Debian 等跨发行版兜底路径。
+- **修复托盘退出后空闲窗口残留（Issue #25，`ipc.rs`、`ui.rs`）**：`ipc-reader` 退出时立即 drop sender 并调用 `request_repaint()`，GUI 检测到远程 daemon 断连即主动关闭。
+- **修复 Linux 编译阻断与接收提示（Issue #4b，`ui.rs`、`popup_win32.rs`）**：修复 `install_now: Option<PathBuf>` 跨平台类型推断；非 Windows 平台明确提示关闭自动接收将拒收全部来文件。
+- **Win10 DPI Manifest、更新窗排版与 Star 提示（Issue #5，`build.rs`、`win32_window.rs`、`ui.rs`）**：双目标嵌入 `PerMonitorV2` manifest、切换 `GetDpiForMonitor` 并补 DPI 诊断日志；非设置页补 `ScrollArea`；修复发送队列误清空与更新窗留白；新增发送满 5 次轻量 Star 提示（含 `--preview-step 8`）。
+
+---
+
 ## v2.4.2 (2026-12-24)
 
 **修复 Linux 发布包启动即 GTK panic（Issue #19）· 补充未加密入站 SDK 帧无敏感结构化诊断日志（Issue #20）**

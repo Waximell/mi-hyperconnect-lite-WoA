@@ -99,15 +99,20 @@ fn is_transient_udp_send_error(err: &io::Error) -> bool {
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::HostUnreachable
             | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::AddrNotAvailable
             | io::ErrorKind::Interrupted
-    )
+    ) || matches!(err.raw_os_error(), Some(10049..=10051))
 }
 
 fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
-    )
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::Interrupted
+    ) || matches!(err.raw_os_error(), Some(10049..=10051 | 10065))
 }
 
 /// Disables Windows `SIO_UDP_CONNRESET` (`0x9800_000C`) so ICMP Port Unreachable
@@ -441,6 +446,13 @@ impl Link for LanLink {
                                     self.peer
                                 );
                             }
+                            // Yield briefly so sustained 10049/10050 cannot spin-starve the actor.
+                            tokio::time::sleep(Duration::from_millis(if count <= 5 {
+                                2
+                            } else {
+                                15
+                            }))
+                            .await;
                             continue;
                         }
                         Err(err) => return Err(err.into()),

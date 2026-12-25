@@ -69,8 +69,9 @@ fn is_transient_media_udp_error(err: &std::io::Error) -> bool {
             | std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::HostUnreachable
             | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::AddrNotAvailable
             | std::io::ErrorKind::Interrupted
-    )
+    ) || matches!(err.raw_os_error(), Some(10049..=10051 | 10065))
 }
 
 #[derive(Default)]
@@ -363,6 +364,7 @@ impl PhysicalActor {
         let (local_ip, peer_ip) = self.route_for(c.physical);
         let link_kind = self.link_kind_for(c.physical);
         let (commands, receiver) = mpsc::channel(64);
+        let (key_tx, key_rx) = tokio::sync::watch::channel(None);
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let (events, initial) = broadcast::channel(CHANNEL_EVENTS_CAP);
         let channel = Channel {
@@ -374,6 +376,7 @@ impl PhysicalActor {
                 local_ip,
                 peer_ip,
                 commands,
+                key_tx,
                 stop_tx,
                 control: self.session.inner.commands.clone(),
                 events: events.clone(),
@@ -405,6 +408,8 @@ impl PhysicalActor {
             event_sizes: VecDeque::new(),
             event_bytes: 0,
             commands: receiver,
+            key_rx,
+            key_rx_open: true,
             stop_rx,
             report: self.media_sender.clone(),
             full: c.full,
@@ -446,6 +451,16 @@ struct ServerReadyGate {
     settle_until: Option<Instant>,
 }
 
+/// Verify an inbound SDK UDP packet comes from the expected peer IP (and, once
+/// locked, the exact peer socket address) without weakening source filtering.
+fn should_accept_udp_source(
+    expected_ip: Ipv4Addr,
+    locked_peer: Option<SocketAddr>,
+    actual: SocketAddr,
+) -> bool {
+    actual.ip() == std::net::IpAddr::V4(expected_ip) && locked_peer.is_none_or(|p| p == actual)
+}
+
 struct MediaActor {
     socket: UdpSocket,
     kcp: Kcp,
@@ -462,6 +477,8 @@ struct MediaActor {
     event_sizes: VecDeque<usize>,
     event_bytes: usize,
     commands: mpsc::Receiver<MediaCommand>,
+    key_rx: tokio::sync::watch::Receiver<Option<Zeroizing<Vec<u8>>>>,
+    key_rx_open: bool,
     stop_rx: tokio::sync::watch::Receiver<bool>,
     report: mpsc::Sender<MediaEvent>,
     full: u32,
@@ -476,6 +493,23 @@ impl MediaActor {
         if let Some(inner) = self.inner_ref.upgrade() {
             *crate::common::lock_or_recover(&inner.last_activity, "channel.last_activity") =
                 Instant::now();
+        }
+    }
+    fn apply_pending_key_update(&mut self) {
+        if !self.key_rx_open {
+            return;
+        }
+        match self.key_rx.has_changed() {
+            Ok(true) => {
+                if let Some(new_key) = self.key_rx.borrow_and_update().clone() {
+                    self.key = new_key;
+                    self.fragments = FragmentBuffer::default();
+                }
+            }
+            Ok(false) => {}
+            Err(_) => {
+                self.key_rx_open = false;
+            }
         }
     }
     fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>> {
@@ -571,6 +605,7 @@ impl MediaActor {
         heartbeat.tick().await;
         let mut buffer = vec![0; 65535];
         let mut dropped_udp: u32 = 0;
+        let mut dropped_unexpected_source: u32 = 0;
         loop {
             if !self.associated && Instant::now() >= self.associate_deadline {
                 self.ready_channel.take();
@@ -600,14 +635,26 @@ impl MediaActor {
             };
             let tick = tokio::time::sleep(kcp_delay);
             tokio::select! {
-                _ = tick => {},
+                biased;
                 _ = super::super::wait_cancelled(&mut self.stop_rx) => {
                     self.ready_channel.take();
                     self.flush_now().await?;
                     let _ = self.events.send(ChannelEvent::Closed("service closed".into()));
                     return Ok(());
                 }
+                changed = self.key_rx.changed(), if self.key_rx_open => {
+                    if changed.is_ok() {
+                        if let Some(new_key) = self.key_rx.borrow_and_update().clone() {
+                            self.key = new_key;
+                            self.fragments = FragmentBuffer::default();
+                        }
+                    } else {
+                        self.key_rx_open = false;
+                    }
+                }
+                _ = tick => {},
                 _ = heartbeat.tick() => {
+                    self.apply_pending_key_update();
                     if self.associated && self.service == "com.xiaomi.mirror:cast" {
                         self.kcp.send(&self.encrypt(&media::application_data(&[0, 0, 0, 0, 0]))?)?;
                     }
@@ -615,12 +662,7 @@ impl MediaActor {
                 packet = self.socket.recv_from(&mut buffer) => {
                     let (n, source) = match packet {
                         Ok(item) => item,
-                        Err(err) if matches!(
-                            err.kind(),
-                            std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::Interrupted
-                        ) => {
+                        Err(err) if is_transient_media_udp_error(&err) => {
                             dropped_udp = dropped_udp.saturating_add(1);
                             if dropped_udp == 1 || dropped_udp.is_multiple_of(100) {
                                 tracing::debug!(
@@ -628,13 +670,32 @@ impl MediaActor {
                                     "[session] ignored transient SDK UDP recv_from error (count={dropped_udp}): {err}"
                                 );
                             }
+                            tokio::time::sleep(Duration::from_millis(if dropped_udp <= 5 {
+                                2
+                            } else {
+                                15
+                            }))
+                            .await;
                             continue;
                         }
                         Err(err) => return Err(err.into()),
                     };
-                    if source.ip() != std::net::IpAddr::V4(self.peer_ip)
-                        || self.peer.is_some_and(|p| p != source)
-                    {
+                    if !should_accept_udp_source(self.peer_ip, self.peer, source) {
+                        dropped_unexpected_source = dropped_unexpected_source.saturating_add(1);
+                        if dropped_unexpected_source == 1
+                            || dropped_unexpected_source.is_multiple_of(100)
+                        {
+                            tracing::warn!(
+                                target: "session",
+                                "[session] dropped inbound SDK UDP packet from unexpected source full={} service={} associated={} expected_peer_ip={} expected_peer={:?} actual_source={} count={dropped_unexpected_source}",
+                                self.full,
+                                self.service,
+                                self.associated,
+                                self.peer_ip,
+                                self.peer,
+                                source
+                            );
+                        }
                         continue;
                     }
                     if let Err(error) = self.kcp.input(&buffer[..n]) {
@@ -651,6 +712,9 @@ impl MediaActor {
                 }
                 command = self.commands.recv(), if !backpressured => match command {
                     Some(MediaCommand::Send(data, _guard, reply)) => {
+                        // Ensure any key published via the watch channel before
+                        // this Send is applied strictly before encrypting (FIFO).
+                        self.apply_pending_key_update();
                         let result = if data.len() > MAX_SDK_SEND_BYTES {
                             Err(anyhow::anyhow!(
                                 "SDK media payload exceeds limit ({} bytes > {MAX_SDK_SEND_BYTES})",
@@ -673,6 +737,8 @@ impl MediaActor {
                 }
             }
             while let Some(packet) = self.kcp.receive()? {
+                // Apply any key published before decrypting inbound packets (FIFO).
+                self.apply_pending_key_update();
                 let (clear, is_encrypted) = if packet.starts_with(&MAGIC) {
                     (packet, false)
                 } else {
@@ -803,8 +869,24 @@ mod tests {
     }
 
     #[test]
+    fn should_accept_udp_source_filters_wrong_ip_and_port() {
+        let expected_ip = Ipv4Addr::new(192, 168, 1, 20);
+        let peer_a: SocketAddr = "192.168.1.20:50000".parse().unwrap();
+        let peer_b: SocketAddr = "192.168.1.20:50001".parse().unwrap();
+        let proxy: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let other: SocketAddr = "192.168.1.99:50000".parse().unwrap();
+
+        assert!(should_accept_udp_source(expected_ip, None, peer_a));
+        assert!(!should_accept_udp_source(expected_ip, None, proxy));
+        assert!(!should_accept_udp_source(expected_ip, None, other));
+        assert!(should_accept_udp_source(expected_ip, Some(peer_a), peer_a));
+        assert!(!should_accept_udp_source(expected_ip, Some(peer_a), peer_b));
+    }
+
+    #[test]
     fn ready_drop_stops_channel_and_generation_filters_stale_events() {
         let (commands, mut cmd_rx) = mpsc::channel(4);
+        let (key_tx, _key_rx) = tokio::sync::watch::channel(None);
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let (control, _ctrl_rx) = mpsc::channel(4);
         let (events, mut event_rx) = broadcast::channel(4);
@@ -817,6 +899,7 @@ mod tests {
                 local_ip: Ipv4Addr::LOCALHOST,
                 peer_ip: Ipv4Addr::LOCALHOST,
                 commands,
+                key_tx,
                 stop_tx,
                 control,
                 events,

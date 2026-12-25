@@ -29,12 +29,15 @@ pub struct AppConfig {
     pub tray_open_mode: TrayOpenMode,
     pub update_source: UpdateSource,
     pub high_speed_transfer: bool,
+    pub send_success_count: u32,
+    pub star_prompt_dismissed: bool,
     pub clipboard_sync_enabled: bool,
     pub auto_accept_incoming: bool,
     pub show_transfer_popup: bool,
     pub show_clipboard_popup: bool,
     pub auto_open_folder_on_receive: bool,
     pub show_shell_menu: bool,
+    pub native_titlebar: bool,
     pub setup_completed: bool,
     pub device_name: String,
     pub settings_window_pos: Option<[f32; 2]>,
@@ -59,12 +62,15 @@ impl Default for AppConfig {
             tray_open_mode: TrayOpenMode::DoubleClick,
             update_source: UpdateSource::GitHub,
             high_speed_transfer: false,
+            send_success_count: 0,
+            star_prompt_dismissed: false,
             clipboard_sync_enabled: true,
             auto_accept_incoming: false,
             show_transfer_popup: true,
             show_clipboard_popup: true,
             auto_open_folder_on_receive: false,
             show_shell_menu: true,
+            native_titlebar: false,
             setup_completed: false,
             device_name: host,
             settings_window_pos: None,
@@ -296,6 +302,66 @@ impl AppConfig {
             }
         };
         latest.update_source = source;
+        let json = serde_json::to_vec_pretty(&latest)?;
+        write_private_file_sync(&path, &json)
+    }
+
+    /// Atomically increment the successful file-send counter and return
+    /// `(new_count, star_prompt_dismissed)` without clobbering concurrent saves.
+    pub fn record_send_success() -> Result<(u32, bool)> {
+        let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
+        let path = paths::config_file();
+        let mut latest = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    tracing::warn!(
+                        "refusing to overwrite corrupt config file {} while recording send success: {err}",
+                        path.display()
+                    );
+                    return Ok((0, true));
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                tracing::warn!(
+                    "skipping send_success_count save because config file {} could not be read: {err}",
+                    path.display()
+                );
+                return Ok((0, true));
+            }
+        };
+        latest.send_success_count = latest.send_success_count.saturating_add(1);
+        let json = serde_json::to_vec_pretty(&latest)?;
+        write_private_file_sync(&path, &json)?;
+        Ok((latest.send_success_count, latest.star_prompt_dismissed))
+    }
+
+    /// Permanently dismiss the GitHub Star prompt without clobbering concurrent saves.
+    pub fn dismiss_star_prompt() -> Result<()> {
+        let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
+        let path = paths::config_file();
+        let mut latest = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    tracing::warn!(
+                        "refusing to overwrite corrupt config file {} while dismissing star prompt: {err}",
+                        path.display()
+                    );
+                    return Ok(());
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                tracing::warn!(
+                    "skipping star_prompt_dismissed save because config file {} could not be read: {err}",
+                    path.display()
+                );
+                return Ok(());
+            }
+        };
+        latest.star_prompt_dismissed = true;
         let json = serde_json::to_vec_pretty(&latest)?;
         write_private_file_sync(&path, &json)
     }

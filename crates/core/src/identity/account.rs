@@ -1,5 +1,5 @@
 //! Cross-platform Xiaomi Lyra identity, pure-Rust P-256 device certificates, and multi-account store.
-use super::http::{account_post, build_no_redirect_client, required};
+use super::http::{account_post_stage, build_no_redirect_client, required};
 use crate::{
     Result,
     common::{
@@ -42,6 +42,84 @@ fn device_subject(uid: &str, device_id: &str, device_type: u32) -> String {
     let device = URL_SAFE_NO_PAD.encode(Sha256::digest(device_id.as_bytes()));
     let account = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{device}{uid}").as_bytes()));
     format!("lyra.{account}.{device}.{device_type}")
+}
+
+fn is_valid_install_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (16..=128).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn create_or_read_install_id(root: &Path, id_file: &Path) -> Result<String> {
+    ensure_private_dir_sync(root).context("failed to prepare account root for install-id")?;
+    let fresh = uuid::Uuid::new_v4().simple().to_string();
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(id_file)
+    {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(fresh.as_bytes())
+                .context("failed to write install-id")?;
+            let _ = file.sync_all();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(id_file, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(fresh)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = std::fs::read_to_string(id_file)
+                .context("failed to re-read existing install-id after race")?;
+            ensure!(
+                is_valid_install_id(&existing),
+                "existing install-id is corrupt after concurrent creation"
+            );
+            Ok(existing.trim().to_owned())
+        }
+        Err(err) => Err(err).context("failed to create install-id"),
+    }
+}
+
+/// Derive a stable per-`(install, uid, profile)` device ID so logging out and
+/// signing back into the same Xiaomi account on the same PC does not register a
+/// duplicate PC entry on the phone (#21), while keeping different accounts
+/// unlinkable and deleting all credentials/keys on logout.
+fn stable_device_id(
+    root: &Path,
+    prefix: &str,
+    uid: &str,
+    profile: DeviceProfile,
+) -> Result<String> {
+    let id_file = root.join("install-id");
+    let install_id = match std::fs::read_to_string(&id_file) {
+        Ok(s) if is_valid_install_id(&s) => s.trim().to_owned(),
+        Ok(_) => {
+            let backup = root.join(format!("install-id.corrupt.{}", epoch_secs()));
+            tracing::warn!(
+                "corrupt install-id at {}; backing up to {} and regenerating",
+                id_file.display(),
+                backup.display()
+            );
+            std::fs::rename(&id_file, &backup).context("failed to back up corrupt install-id")?;
+            create_or_read_install_id(root, &id_file)?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            create_or_read_install_id(root, &id_file)?
+        }
+        Err(err) => {
+            return Err(err).context("failed to read install-id");
+        }
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(install_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(uid.trim().as_bytes());
+    hasher.update(b":");
+    hasher.update(profile.slug().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    Ok(format!("{prefix}-{}", &digest[..32]))
 }
 
 fn validate_dates(cert: &Certificate) -> Result<()> {
@@ -541,7 +619,18 @@ impl Account {
         directory: impl AsRef<Path>,
         profile: DeviceProfile,
     ) -> Result<Self> {
+        let dir = directory.as_ref();
+        let install_root = dir.parent().unwrap_or(dir);
+        Self::register_profile_with_install_root(dir, install_root, profile).await
+    }
+
+    async fn register_profile_with_install_root(
+        directory: impl AsRef<Path>,
+        install_root: impl AsRef<Path>,
+        profile: DeviceProfile,
+    ) -> Result<Self> {
         let directory = directory.as_ref();
+        let install_root = install_root.as_ref();
         let credentials = Credentials::load(directory).await?;
         ensure!(
             credentials.sid == "miconnect",
@@ -560,9 +649,10 @@ impl Account {
             );
         }
         let client = build_no_redirect_client(Duration::from_secs(25))?;
-        let cert2_resp = account_post(
+        let cert2_resp = account_post_stage(
             &client,
             &credentials,
+            "lv2Cert",
             "/appgateway/miot/miconnect_server/MiconnectService/common/lv2Cert",
             b"{}",
         )
@@ -573,8 +663,9 @@ impl Account {
         validate_dates(&parsed_cert2)?;
         if !device_path.exists() {
             let prefix = if cfg!(windows) { "win" } else { "linux" };
+            let device_id = stable_device_id(install_root, prefix, &credentials.user_id, profile)?;
             let value = serde_json::json!({
-                "device_id": format!("{prefix}-{}", uuid::Uuid::new_v4().simple()),
+                "device_id": device_id,
                 "device_type": profile.device_type(),
                 "created_epoch": epoch_secs()
             });
@@ -606,9 +697,10 @@ impl Account {
         });
         let mut json = serde_json::to_vec(&payload)?;
         json.push(b'\n');
-        let cert3_resp = account_post(
+        let cert3_resp = account_post_stage(
             &client,
             &credentials,
+            "getCert",
             "/appgateway/miot/miconnect_server/MiconnectService/common/lyra/getCert",
             &json,
         )
@@ -715,12 +807,13 @@ impl AccountStore {
 
     pub fn active_id(&self) -> Result<Option<String>> {
         let index = self.load_index()?;
-        if let Some(id) = index.active_id
-            && index.accounts.iter().any(|rec| rec.id == id)
-        {
-            return Ok(Some(id));
-        }
-        Ok(index.accounts.first().map(|rec| rec.id.clone()))
+        // No fallback to `accounts.first()`: an explicit `None` means the
+        // user logged out, and silently reviving a remaining historical
+        // account would undo that (B-1). A stale id pointing at a removed
+        // record likewise resolves to `None`, not to some other account.
+        Ok(index
+            .active_id
+            .filter(|id| index.accounts.iter().any(|rec| &rec.id == id)))
     }
 
     pub fn get(&self, id: &str) -> Result<Option<AccountRecord>> {
@@ -873,29 +966,47 @@ impl AccountStore {
         );
         let id = format!("{}-{}", credentials.user_id.trim(), profile.slug());
         let target_dir = self.account_dir(&id)?;
-        let existed_before = target_dir.exists();
-        ensure_private_dir_sync(&target_dir)?;
+        // Stage credentials and complete online device registration inside
+        // `staging_dir` first (reading `install-id` from `self.root`), so an
+        // existing account in `target_dir` is never overwritten on network
+        // failure or cancellation.
+        ensure_private_dir_sync(staging_dir)?;
         save_secret(
-            &target_dir.join("credentials.json"),
+            &staging_dir.join("credentials.json"),
             &serde_json::to_vec_pretty(credentials)?,
         )
         .await?;
-        let account = match Account::register_profile(&target_dir, profile).await {
-            Ok(account) => account,
-            Err(err) => {
-                if !existed_before {
-                    let _ = tokio::fs::remove_dir_all(&target_dir).await;
+        let account =
+            match Account::register_profile_with_install_root(staging_dir, &self.root, profile)
+                .await
+            {
+                Ok(account) => account,
+                Err(err) => {
+                    let _ = tokio::fs::remove_dir_all(staging_dir).await;
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
-        let _ = tokio::fs::remove_dir_all(staging_dir).await;
-        // Re-check epoch after network registration before publishing `active_id` in `index.json`.
+            };
+        // Re-check epoch after network registration before touching `target_dir` or `index.json`.
         if !allow_commit() {
-            if !existed_before {
-                let _ = tokio::fs::remove_dir_all(&target_dir).await;
-            }
+            let _ = tokio::fs::remove_dir_all(staging_dir).await;
             return Ok(None);
+        }
+        // Atomically swap `staging_dir` into `target_dir`, rolling back on failure.
+        if target_dir.exists() {
+            let backup_dir = self
+                .root
+                .join(format!(".{id}.bak.{}", uuid::Uuid::new_v4().simple()));
+            std::fs::rename(&target_dir, &backup_dir)
+                .context("failed to back up existing account directory")?;
+            if let Err(err) = std::fs::rename(staging_dir, &target_dir) {
+                let _ = std::fs::rename(&backup_dir, &target_dir);
+                let _ = tokio::fs::remove_dir_all(staging_dir).await;
+                return Err(err).context("failed to commit staged account directory");
+            }
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        } else {
+            std::fs::rename(staging_dir, &target_dir)
+                .context("failed to commit staged account directory")?;
         }
         let mut index = self.load_index()?;
         let record = AccountRecord {
@@ -937,7 +1048,11 @@ impl AccountStore {
             "account record not found: {id}"
         );
         if index.active_id.as_deref() == Some(id) {
-            index.active_id = index.accounts.first().map(|r| r.id.clone());
+            // Logging out must not silently switch to another stored
+            // account; stay logged out until the user signs in again.
+            // Only this account's directory is removed below — the shared
+            // `install-id` (stable device ID, #21) is left untouched.
+            index.active_id = None;
         }
         self.save_index(&index)?;
         if dir.exists() {
@@ -1187,5 +1302,150 @@ mod tests {
         assert!(broken_entries(&dir).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stable_device_id_reuses_same_id_per_account_and_separates_accounts() {
+        let root = std::env::temp_dir().join(format!("mhc-stable-did-{}", uuid::Uuid::new_v4()));
+        ensure_private_dir_sync(&root).unwrap();
+        let a1 = stable_device_id(&root, "win", "10001", DeviceProfile::Pc).unwrap();
+        let a2 = stable_device_id(&root, "win", "10001", DeviceProfile::Pc).unwrap();
+        let b1 = stable_device_id(&root, "win", "20002", DeviceProfile::Pc).unwrap();
+        let a_other = stable_device_id(&root, "win", "10001", DeviceProfile::OtherPc).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b1);
+        assert_ne!(a1, a_other);
+        assert!(a1.starts_with("win-") && a1.len() == 36);
+    }
+
+    #[test]
+    fn stable_device_id_backs_up_corrupt_file_and_regenerates() {
+        let root = std::env::temp_dir().join(format!("mhc-corrupt-did-{}", uuid::Uuid::new_v4()));
+        ensure_private_dir_sync(&root).unwrap();
+        std::fs::write(root.join("install-id"), b"short").unwrap();
+
+        let did = stable_device_id(&root, "win", "10001", DeviceProfile::Pc).unwrap();
+        assert!(did.starts_with("win-") && did.len() == 36);
+        let backups: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("install-id.corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 1, "expected corrupt backup: {backups:?}");
+        assert_eq!(std::fs::read(root.join(&backups[0])).unwrap(), b"short");
+        // Subsequent calls reuse the regenerated install-id.
+        let did2 = stable_device_id(&root, "win", "10001", DeviceProfile::Pc).unwrap();
+        assert_eq!(did, did2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stable_device_id_propagates_io_error_without_overwriting() {
+        let root = std::env::temp_dir().join(format!("mhc-io-did-{}", uuid::Uuid::new_v4()));
+        ensure_private_dir_sync(&root).unwrap();
+        // A directory at `install-id` triggers a real I/O error on read.
+        let id_path = root.join("install-id");
+        std::fs::create_dir(&id_path).unwrap();
+        std::fs::write(id_path.join("marker"), b"keep").unwrap();
+
+        let err = stable_device_id(&root, "win", "10001", DeviceProfile::Pc)
+            .expect_err("I/O error must propagate instead of fabricating a temporary ID");
+        assert!(error_chain_contains_io(&err), "unexpected error: {err:#}");
+        assert!(id_path.is_dir());
+        assert_eq!(std::fs::read(id_path.join("marker")).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn complete_login_if_preserves_existing_account_when_registration_fails() {
+        let root = std::env::temp_dir().join(format!("mhc-relogin-fail-{}", uuid::Uuid::new_v4()));
+        ensure_private_dir_sync(&root).unwrap();
+        let store = AccountStore::new(&root);
+        let existing_dir = root.join("10001-pc");
+        ensure_private_dir_sync(&existing_dir).unwrap();
+        let original_creds = b"{\"user_id\":\"10001\",\"marker\":\"original\"}";
+        save_secret(&existing_dir.join("credentials.json"), original_creds)
+            .await
+            .unwrap();
+
+        let staging = store.new_staging_guard().unwrap();
+        // Invalid `sid` causes `register_profile_with_install_root` to fail immediately
+        // before any network call, verifying `target_dir` stays untouched.
+        let bad_creds = Credentials {
+            user_id: "10001".into(),
+            sid: "not-miconnect".into(),
+            security: "sec".into(),
+            service_token: "tok".into(),
+            c_user_id: String::new(),
+            region: ServiceRegion::Cn,
+        };
+        let res = store
+            .complete_login_if(staging.path(), &bad_creds, DeviceProfile::Pc, || true)
+            .await;
+        assert!(res.is_err());
+        let still_on_disk = load_secret(&existing_dir.join("credentials.json"))
+            .await
+            .unwrap();
+        assert_eq!(still_on_disk, original_creds);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn removing_active_account_stays_logged_out_and_keeps_install_id() {
+        let root = std::env::temp_dir().join(format!("mhc-remove-active-{}", uuid::Uuid::new_v4()));
+        ensure_private_dir_sync(&root).unwrap();
+        let store = AccountStore::new(&root);
+        let record = |id: &str, user_id: &str| AccountRecord {
+            id: id.to_owned(),
+            user_id: user_id.to_owned(),
+            profile: DeviceProfile::Pc,
+            region: ServiceRegion::Cn,
+            label: String::new(),
+            avatar_path: None,
+        };
+        // A historical account remains stored while `current-pc` is active:
+        // removing the active one must not revive the historical one.
+        store
+            .save_index(&AccountIndex {
+                active_id: Some("current-pc".to_owned()),
+                accounts: vec![record("old-pc", "10001"), record("current-pc", "20002")],
+            })
+            .unwrap();
+        for id in ["old-pc", "current-pc"] {
+            ensure_private_dir_sync(&root.join(id)).unwrap();
+            std::fs::write(root.join(id).join("credentials.json"), b"{}").unwrap();
+        }
+        let install_id = "0123456789abcdef0123456789abcdef";
+        std::fs::write(root.join("install-id"), install_id).unwrap();
+        assert_eq!(
+            store.active_record().unwrap().map(|rec| rec.id),
+            Some("current-pc".to_owned())
+        );
+
+        store.remove("current-pc").unwrap();
+
+        assert_eq!(store.active_id().unwrap(), None);
+        assert!(store.active_record().unwrap().is_none());
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .into_iter()
+                .map(|rec| rec.id)
+                .collect::<Vec<_>>(),
+            vec!["old-pc".to_owned()],
+            "the historical account record itself is not deleted"
+        );
+        assert!(!root.join("current-pc").exists());
+        assert!(root.join("old-pc").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("install-id")).unwrap(),
+            install_id,
+            "install-id must survive logout for the stable device ID (#21)"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

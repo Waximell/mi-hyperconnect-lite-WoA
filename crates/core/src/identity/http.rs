@@ -42,9 +42,31 @@ pub(super) fn trusted_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+/// Applies the Windows system proxy (if any) to a login client builder.
+///
+/// Login traffic must honour the same system proxy as the updater (#5):
+/// on networks that only allow egress through a proxy, a direct login
+/// connection simply fails. A proxy value reqwest cannot parse is ignored
+/// rather than blocking login — direct connection is the fallback.
+fn apply_system_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    apply_proxy_url(builder, crate::common::windows_system_proxy().as_deref())
+}
+
+fn apply_proxy_url(
+    builder: reqwest::ClientBuilder,
+    proxy_url: Option<&str>,
+) -> reqwest::ClientBuilder {
+    if let Some(proxy_url) = proxy_url
+        && let Ok(proxy) = reqwest::Proxy::all(proxy_url)
+    {
+        return builder.proxy(proxy);
+    }
+    builder
+}
+
 /// Builds an HTTPS-only `reqwest::Client` that refuses all redirects (used for cookie-bearing POSTs).
 pub(super) fn build_no_redirect_client(timeout: Duration) -> Result<Client> {
-    Client::builder()
+    let builder = Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(timeout.min(Duration::from_secs(10)))
@@ -53,7 +75,8 @@ pub(super) fn build_no_redirect_client(timeout: Duration) -> Result<Client> {
             "MiHyperConnectLite/{} ({})",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS
-        ))
+        ));
+    apply_system_proxy(builder)
         .build()
         .context("failed to build no-redirect Xiaomi HTTP client")
 }
@@ -80,7 +103,7 @@ pub(super) fn build_trusted_client_with_cookies(
     if let Some(jar) = cookies {
         builder = builder.cookie_provider(jar);
     }
-    builder
+    apply_system_proxy(builder)
         .build()
         .context("failed to build trusted Xiaomi HTTP client")
 }
@@ -126,9 +149,10 @@ fn escape(s: &str) -> String {
     }
     out
 }
-pub(super) async fn account_post(
+pub(super) async fn account_post_stage(
     client: &Client,
     c: &Credentials,
+    stage: &str,
     path: &str,
     data: &[u8],
 ) -> Result<serde_json::Value> {
@@ -177,9 +201,9 @@ pub(super) async fn account_post(
         .body(body)
         .send()
         .await
-        .map_err(http_error)?
+        .map_err(|e| http_error_stage(stage, e))?
         .error_for_status()
-        .map_err(http_error)?;
+        .map_err(|e| http_error_stage(stage, e))?;
     let raw = read_bytes_limited(response).await?;
     let clear = if raw.starts_with(b"{") {
         raw.to_vec()
@@ -189,14 +213,26 @@ pub(super) async fn account_post(
     let value: serde_json::Value = serde_json::from_slice(&clear)?;
     ensure!(
         value["code"].as_i64() == Some(0),
-        "account request failed, code={}",
+        "account request failed ({stage}), code={}",
         value["code"]
     );
     Ok(value["result"].clone())
 }
 
 pub(super) async fn json_response(response: reqwest::Response) -> Result<serde_json::Value> {
-    let bytes = read_bytes_limited(response.error_for_status().map_err(http_error)?).await?;
+    json_response_stage("account", response).await
+}
+
+pub(super) async fn json_response_stage(
+    stage: &str,
+    response: reqwest::Response,
+) -> Result<serde_json::Value> {
+    let bytes = read_bytes_limited(
+        response
+            .error_for_status()
+            .map_err(|e| http_error_stage(stage, e))?,
+    )
+    .await?;
     let bytes = bytes.strip_prefix(b"&&&START&&&").unwrap_or(&bytes);
     Ok(serde_json::from_slice(bytes)?)
 }
@@ -204,10 +240,27 @@ pub(super) async fn json_response(response: reqwest::Response) -> Result<serde_j
 // OAuth callback and polling URLs contain short-lived secrets. Remove the URL
 // before converting to the user-visible error chain.
 pub(super) fn http_error(error: reqwest::Error) -> anyhow::Error {
+    http_error_stage("account", error)
+}
+
+pub(super) fn http_error_stage(stage: &str, error: reqwest::Error) -> anyhow::Error {
+    let status = error.status();
     anyhow::anyhow!(
-        "Xiaomi account HTTP request failed: {}",
-        error.without_url()
+        "{}",
+        http_error_message(stage, status, &error.without_url().to_string())
     )
+}
+
+fn http_error_message(stage: &str, status: Option<reqwest::StatusCode>, error: &str) -> String {
+    let mut message = format!("Xiaomi account HTTP request failed ({stage}): {error}");
+    if status == Some(reqwest::StatusCode::UNAUTHORIZED) {
+        // A persistent 401 at login is often a skewed system clock (the
+        // signed request timestamps fall outside the server's window) or
+        // a proxy intercepting the request, not wrong credentials (#5).
+        message
+            .push_str("。若反复出现 401，请检查系统日期时间是否自动同步，以及是否启用了系统代理");
+    }
+    message
 }
 
 // A generic SSO cookie must not replace the service-specific STS token.
@@ -239,5 +292,35 @@ mod tests {
             err.is_builder() || msg.contains("https") || msg.contains("scheme"),
             "unexpected error for blocked HTTP URL: {err:?}"
         );
+    }
+
+    #[test]
+    fn unparseable_system_proxy_does_not_block_login_client() {
+        // A malformed proxy value is ignored (direct-connection fallback);
+        // a well-formed one and no proxy at all also build fine.
+        for proxy_url in [None, Some("http://127.0.0.1:7890"), Some("://not a proxy")] {
+            apply_proxy_url(Client::builder().https_only(true), proxy_url)
+                .build()
+                .unwrap_or_else(|err| panic!("client builds for {proxy_url:?}: {err}"));
+        }
+    }
+
+    #[test]
+    fn http_401_error_appends_clock_and_proxy_hint() {
+        let hint = "若反复出现 401，请检查系统日期时间是否自动同步，以及是否启用了系统代理";
+        let unauthorized = http_error_message(
+            "serviceLogin",
+            Some(reqwest::StatusCode::UNAUTHORIZED),
+            "HTTP status client error (401 Unauthorized)",
+        );
+        assert!(
+            unauthorized.contains(hint),
+            "401 hint missing: {unauthorized}"
+        );
+
+        for status in [None, Some(reqwest::StatusCode::FORBIDDEN)] {
+            let other = http_error_message("serviceLogin", status, "request failed");
+            assert!(!other.contains(hint), "hint only for 401: {other}");
+        }
     }
 }

@@ -25,6 +25,16 @@ mod imp {
         bottom: i32,
     }
 
+    /// Win32 `MONITORINFO` layout (physical pixels) for `GetMonitorInfoW`.
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     const HTCAPTION: usize = 2;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -58,15 +68,53 @@ mod imp {
             f_win_ini: u32,
         ) -> i32;
         fn GetDpiForSystem() -> u32;
+        fn MonitorFromPoint(pt: Point, flags: u32) -> isize;
+        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
     }
 
-    /// System DPI scale factor (1.0 at 96 DPI). `GetDpiForSystem` reports the
-    /// system DPI only, so on multi-monitor setups with mixed per-monitor
-    /// scaling this is an approximation for non-primary displays.
+    #[link(name = "shcore")]
+    unsafe extern "system" {
+        fn GetDpiForMonitor(
+            hmonitor: isize,
+            dpi_type: u32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
+    }
+
+    /// System DPI scale factor (1.0 at 96 DPI); fallback when the
+    /// per-monitor query below is unavailable.
     fn system_dpi_scale() -> f32 {
         // SAFETY: `GetDpiForSystem` takes no arguments and has no preconditions.
         let dpi = unsafe { GetDpiForSystem() };
         (dpi as f32 / 96.0).max(1.0)
+    }
+
+    /// DPI scale factor (1.0 at 96 DPI) of the monitor nearest to the
+    /// physical-pixel point `pt`, via `MonitorFromPoint` +
+    /// `GetDpiForMonitor(MDT_EFFECTIVE_DPI)`. Falls back to
+    /// [`system_dpi_scale`] if either call fails, so mixed-scaling
+    /// multi-monitor setups use the target display's scaling instead of
+    /// the system DPI.
+    fn dpi_scale_for_point(pt: Point) -> f32 {
+        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        const MDT_EFFECTIVE_DPI: u32 = 0;
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        // SAFETY: `pt` is a plain value; `dpi_x`/`dpi_y` are valid writable
+        // stack locals matching `GetDpiForMonitor`'s out-parameter types,
+        // and the monitor handle is checked non-zero before use.
+        let ok = unsafe {
+            let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            monitor != 0
+                && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+        };
+        if ok && dpi_x > 0 {
+            (dpi_x as f32 / 96.0).max(1.0)
+        } else {
+            system_dpi_scale()
+        }
     }
 
     /// Primary monitor work area (excluding taskbar) in egui logical points.
@@ -88,7 +136,55 @@ mod imp {
         if ok == 0 || w < 200.0 || h < 200.0 {
             return None;
         }
-        let scale = system_dpi_scale();
+        let scale = dpi_scale_for_point(Point {
+            x: (rect.left + rect.right) / 2,
+            y: (rect.top + rect.bottom) / 2,
+        });
+        Some([w / scale, h / scale])
+    }
+
+    /// Work area (excluding taskbar) of the monitor currently hosting `frame`,
+    /// in egui logical points. Falls back to [`primary_work_area_logical_size`]
+    /// if the window handle or monitor query is unavailable.
+    pub fn window_work_area_logical_size(frame: &Frame) -> Option<[f32; 2]> {
+        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        const MDT_EFFECTIVE_DPI: u32 = 0;
+        let Some(hwnd) = extract_hwnd(frame) else {
+            return primary_work_area_logical_size();
+        };
+        let mut info = MonitorInfo {
+            cb_size: core::mem::size_of::<MonitorInfo>() as u32,
+            ..Default::default()
+        };
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        // SAFETY: `hwnd` comes from live `eframe::Frame`; `info` has `cb_size`
+        // initialized to `size_of::<MonitorInfo>()` and `dpi_x`/`dpi_y` are
+        // valid writable stack locals.
+        let (ok, dpi_ok) = unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor == 0 {
+                (false, false)
+            } else {
+                let got_info = GetMonitorInfoW(monitor, &mut info as *mut MonitorInfo) != 0;
+                let got_dpi =
+                    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0;
+                (got_info, got_dpi)
+            }
+        };
+        if !ok {
+            return primary_work_area_logical_size();
+        }
+        let w = (info.rc_work.right - info.rc_work.left) as f32;
+        let h = (info.rc_work.bottom - info.rc_work.top) as f32;
+        if w < 200.0 || h < 200.0 {
+            return primary_work_area_logical_size();
+        }
+        let scale = if dpi_ok && dpi_x > 0 {
+            (dpi_x as f32 / 96.0).max(1.0)
+        } else {
+            system_dpi_scale()
+        };
         Some([w / scale, h / scale])
     }
 
@@ -97,11 +193,22 @@ mod imp {
         const SM_YVIRTUALSCREEN: i32 = 77;
         const SM_CXVIRTUALSCREEN: i32 = 78;
         const SM_CYVIRTUALSCREEN: i32 = 79;
+        let [x, y] = pos;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
         // `GetSystemMetrics` returns physical pixels (per-monitor-v2 aware),
-        // while `pos`/`win_w`/`win_h` are egui logical points: divide by the
-        // system DPI scale to compare in logical space. `GetDpiForSystem` is
-        // the system DPI, so mixed-scaling multi-monitor setups are approximate.
-        let scale = system_dpi_scale();
+        // while `pos`/`win_w`/`win_h` are egui logical points: divide by a
+        // DPI scale to compare in logical space. Use the scale of the
+        // monitor nearest the saved position (estimated in physical pixels
+        // via the system scale) so mixed-scaling setups clamp against the
+        // target display; `GetDpiForSystem` remains the fallback inside
+        // `dpi_scale_for_point`.
+        let sys_scale = system_dpi_scale();
+        let scale = dpi_scale_for_point(Point {
+            x: (x * sys_scale).round() as i32,
+            y: (y * sys_scale).round() as i32,
+        });
         // SAFETY: `GetSystemMetrics` takes plain integer metric indices and has no preconditions.
         let (vx, vy, vw, vh) = unsafe {
             (
@@ -113,10 +220,6 @@ mod imp {
         };
         if vw < 200.0 || vh < 200.0 {
             return Some(pos);
-        }
-        let [x, y] = pos;
-        if !x.is_finite() || !y.is_finite() {
-            return None;
         }
         let margin = 40.0;
         let max_x = (vx + vw - win_w.min(vw * 0.5).max(margin)).max(vx);
@@ -217,10 +320,16 @@ mod imp {
 pub use imp::{
     apply_rounded_corners, attach_parent_console, begin_drag, clamp_pos_to_virtual_screen,
     enable_dpi_awareness, focus_existing_window_by_title, primary_work_area_logical_size,
+    window_work_area_logical_size,
 };
 
 #[cfg(not(target_os = "windows"))]
 pub fn primary_work_area_logical_size() -> Option<[f32; 2]> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn window_work_area_logical_size(_frame: &eframe::Frame) -> Option<[f32; 2]> {
     None
 }
 

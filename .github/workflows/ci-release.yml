@@ -92,6 +92,54 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Smoke test --version (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          version="$(awk '/^\[workspace\.package\]/{f=1; next} /^\[/{f=0} f && /^version[[:space:]]*=/{gsub(/["[:space:]]/, "", $3); print $3; exit}' Cargo.toml)"
+          test -n "$version" || { echo "::error::Could not parse workspace.package version from Cargo.toml"; exit 1; }
+          out="$(./target/${{ matrix.target }}/release/${{ matrix.bin }} --version)"
+          echo "--version output: $out (Cargo.toml: $version)"
+          if [ "$out" != "mi-hyperconnect $version" ] && [ "$out" != "$version" ]; then
+            echo "::error::--version output '$out' does not match Cargo.toml version '$version'"
+            exit 1
+          fi
+
+      - name: Smoke test --version (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $version = $Matches[1]
+          } else {
+            throw "Could not parse workspace.package version from Cargo.toml"
+          }
+          # Capture via ProcessStartInfo: the exe uses windows_subsystem = "windows",
+          # so a plain `& exe --version` in pwsh does not reliably wait/capture stdout
+          # (same approach as scripts/package-release.ps1).
+          $exe = (Resolve-Path "target/${{ matrix.target }}/release/${{ matrix.bin }}").Path
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $exe
+          $psi.Arguments = "--version"
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.CreateNoWindow = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit(10000)) { try { $proc.Kill() } catch {}; throw "Timed out running '$exe --version'" }
+            $out = $stdoutTask.Result.Trim()
+            $err = $stderrTask.Result.Trim()
+            $code = $proc.ExitCode
+          } finally { $proc.Dispose() }
+          Write-Host "--version output: $out (Cargo.toml: $version)"
+          if ($code -ne 0) { throw "'$exe --version' failed with exit code $code`: $err" }
+          if ($out -cne "mi-hyperconnect $version" -and $out -cne $version) {
+            throw "--version output '$out' does not match Cargo.toml version '$version'"
+          }
+
       - name: Package artifact (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -105,7 +153,34 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force "dist/${{ matrix.artifact }}" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}", LICENSE, THIRD_PARTY_NOTICES.md "dist/${{ matrix.artifact }}/"
+          # Launcher / firewall / uninstall scripts, shared with scripts/package-release.ps1.
+          Get-ChildItem -LiteralPath "scripts/windows-dist" -Force | Copy-Item -Destination "dist/${{ matrix.artifact }}" -Recurse -Force
           Compress-Archive -Path "dist/${{ matrix.artifact }}/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
+          $verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mhc-verify-" + [System.Guid]::NewGuid().ToString("N"))
+          try {
+            Expand-Archive -Path "dist/${{ matrix.artifact }}.zip" -DestinationPath $verifyDir -Force
+            $requiredFiles = @(
+              "mi-hyperconnect.exe",
+              "LICENSE",
+              "THIRD_PARTY_NOTICES.md",
+              "启动小米互联轻量版.bat",
+              "启动纯后台服务.bat",
+              "发送文件.bat",
+              "配置防火墙放行(可选).bat",
+              "一键卸载还原.bat",
+              "scripts/config-firewall.ps1"
+            )
+            foreach ($rel in $requiredFiles) {
+              $full = Join-Path $verifyDir $rel
+              if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                throw "Windows release zip missing required file: $rel"
+              }
+            }
+          } finally {
+            if (Test-Path -LiteralPath $verifyDir) {
+              Remove-Item -LiteralPath $verifyDir -Recurse -Force
+            }
+          }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -122,6 +197,16 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          version="$(awk '/^\[workspace\.package\]/{f=1; next} /^\[/{f=0} f && /^version[[:space:]]*=/{gsub(/["[:space:]]/, "", $3); print $3; exit}' Cargo.toml)"
+          tag="${GITHUB_REF_NAME#v}"
+          echo "tag: $GITHUB_REF_NAME (version $tag), Cargo.toml: $version"
+          if [ -z "$version" ] || [ "$tag" != "$version" ]; then
+            echo "::error::Release tag '$GITHUB_REF_NAME' does not match Cargo.toml version '$version'"
+            exit 1
+          fi
 
       - uses: actions/download-artifact@v4
         with:

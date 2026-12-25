@@ -86,6 +86,86 @@ fn decide_inbound_p2p(
     InboundP2pDecision::Upgrade
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DuplicatePeerPortKeyAction {
+    /// Repeat request carried the same key; keep `trans_key` as-is.
+    KeepMatching,
+    /// Repeat request arrived on an authenticated encrypted frame with a
+    /// different key (e.g. re-negotiation); adopt the new key.
+    UpdateFromEncrypted,
+    /// Repeat request arrived on a plaintext frame with a different key;
+    /// never let unauthenticated plaintext overwrite the authenticated
+    /// `trans_key` (see `is_valid_plaintext_peer_port_request` in data.rs).
+    KeepRejectPlaintext,
+}
+
+struct DuplicatePeerPortPlan {
+    port: u16,
+    key_match: bool,
+    action: DuplicatePeerPortKeyAction,
+    pending_key: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// Decide what a duplicate `PeerPortRequest` (one arriving after `sdk_port`
+/// was already assigned) should do to `trans_key` without mutating state yet.
+/// Callers must queue the reply and sync `MediaActor` before committing any
+/// returned replacement key so `LogicalConnection.trans_key` and
+/// `MediaActor.key` can never diverge.
+fn plan_duplicate_peer_port_key(
+    current_key: &[u8],
+    key: &[u8],
+    from_encrypted_frame: bool,
+    existing_port: u16,
+) -> Result<DuplicatePeerPortPlan> {
+    ensure!(key.len() == 32, "invalid PeerPort key length");
+    let key_match = current_key == key;
+    let (action, pending_key) = match (key_match, from_encrypted_frame) {
+        (true, _) => (DuplicatePeerPortKeyAction::KeepMatching, None),
+        (false, true) => (
+            DuplicatePeerPortKeyAction::UpdateFromEncrypted,
+            Some(Zeroizing::new(key.to_vec())),
+        ),
+        (false, false) => (DuplicatePeerPortKeyAction::KeepRejectPlaintext, None),
+    };
+    Ok(DuplicatePeerPortPlan {
+        port: existing_port,
+        key_match,
+        action,
+        pending_key,
+    })
+}
+
+/// Atomically execute a planned duplicate `PeerPortRequest` reply + key sync:
+/// `queue_reply` runs first, then `sync_media_key` (only when replacing the
+/// key from an encrypted frame), and `trans_key` is updated last. If either
+/// step fails, `trans_key` remains unchanged.
+async fn commit_duplicate_peer_port_key<Q, S, Fut>(
+    trans_key: &mut Zeroizing<Vec<u8>>,
+    key: &[u8],
+    from_encrypted_frame: bool,
+    existing_port: u16,
+    queue_reply: Q,
+    sync_media_key: S,
+) -> Result<(u16, bool, DuplicatePeerPortKeyAction)>
+where
+    Q: FnOnce(u16) -> Result<()>,
+    S: FnOnce(Zeroizing<Vec<u8>>) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let plan = plan_duplicate_peer_port_key(
+        trans_key.as_slice(),
+        key,
+        from_encrypted_frame,
+        existing_port,
+    )?;
+    queue_reply(plan.port)?;
+    if let Some(new_key) = plan.pending_key {
+        sync_media_key(new_key.clone()).await?;
+        *trans_key = new_key;
+    }
+    Ok((plan.port, plan.key_match, plan.action))
+}
+
 impl PhysicalActor {
     pub(super) fn start_logical(
         &mut self,
@@ -366,7 +446,9 @@ impl PhysicalActor {
             && let Some(request) = c.quick_peer_port.take()
         {
             let (id, key) = sdk::decode_quick_peer_port(&request)?;
-            self.respond_peer_port(c, id, &key).await?;
+            // quick_peer_port only originates from an authenticated
+            // (encrypted) ServiceRequest / embedded private data.
+            self.respond_peer_port(c, id, &key, true).await?;
         }
         Ok(true)
     }
@@ -412,7 +494,10 @@ impl PhysicalActor {
                     );
                     match sdk::decode_quick_peer_port(&request) {
                         Ok((id, key)) => {
-                            if let Err(error) = self.respond_peer_port(&mut c, id, &key).await {
+                            // Deferred quick_peer_port: authenticated origin,
+                            // as in respond_request.
+                            if let Err(error) = self.respond_peer_port(&mut c, id, &key, true).await
+                            {
                                 tracing::warn!(
                                     target: "session",
                                     "[session] quick_peer_port LAN fallback failed full={full}: {error:#}"
@@ -432,22 +517,76 @@ impl PhysicalActor {
         self.connections.insert(full, c);
     }
 
+    /// `from_encrypted_frame` must reflect whether the frame carrying this
+    /// request was AEAD-authenticated (or, for deferred `quick_peer_port`,
+    /// whether its authenticated origin was encrypted). A plaintext repeat
+    /// request must never overwrite the authenticated `trans_key`.
     pub(super) async fn respond_peer_port(
         &mut self,
         c: &mut LogicalConnection,
         request_id: u64,
         key: &[u8],
+        from_encrypted_frame: bool,
     ) -> Result<()> {
-        if let Some(port) = c.sdk_port {
-            let reply = ChannelControl::peer_port_response(request_id, c.sdk_id, port);
-            self.queue_on(
-                c.physical,
-                &try_wrap_sdk(c.peer_local, &c.auth.encrypt(&reply.encode())?)?,
+        if let Some(existing_port) = c.sdk_port {
+            let plan = plan_duplicate_peer_port_key(
+                c.trans_key.as_slice(),
+                key,
+                from_encrypted_frame,
+                existing_port,
             )?;
-            self.phase(&format!(
-                "duplicate inbound SDK port request, reusing full={} service={} port={port}",
-                c.full, c.service
-            ));
+            if plan.pending_key.is_some() {
+                let Some(channel) = c.channel.as_ref() else {
+                    anyhow::bail!(
+                        "SDK media channel missing for duplicate encrypted PeerPortRequest"
+                    );
+                };
+                ensure!(
+                    !channel.is_closed(),
+                    "SDK media channel closed before duplicate PeerPortRequest key update"
+                );
+            }
+            let reply = ChannelControl::peer_port_response(request_id, c.sdk_id, plan.port);
+            let wrapped = try_wrap_sdk(c.peer_local, &c.auth.encrypt(&reply.encode())?)?;
+            let channel_for_sync = c.channel.clone();
+            let physical = c.physical;
+            let (port, key_match, action) = commit_duplicate_peer_port_key(
+                &mut c.trans_key,
+                key,
+                from_encrypted_frame,
+                existing_port,
+                |_| self.queue_on(physical, &wrapped),
+                |new_key| async move {
+                    let channel = channel_for_sync
+                        .context("SDK media channel missing for duplicate PeerPortRequest")?;
+                    channel.update_key(new_key).await
+                },
+            )
+            .await?;
+            match action {
+                DuplicatePeerPortKeyAction::KeepMatching => {
+                    self.phase(&format!(
+                        "duplicate inbound SDK port request, reusing full={} service={} port={port}",
+                        c.full, c.service
+                    ));
+                }
+                DuplicatePeerPortKeyAction::UpdateFromEncrypted => {
+                    tracing::warn!(
+                        target: "session",
+                        "[session] duplicate inbound SDK port request on encrypted frame carried a different key; synced trans_key to MediaActor full={} service={} port={port} key_match={key_match} from_encrypted={from_encrypted_frame}",
+                        c.full,
+                        c.service
+                    );
+                }
+                DuplicatePeerPortKeyAction::KeepRejectPlaintext => {
+                    tracing::warn!(
+                        target: "session",
+                        "[session] duplicate inbound SDK port request on plaintext frame carried a different key; keeping authenticated trans_key full={} service={} port={port} key_match={key_match} from_encrypted={from_encrypted_frame}",
+                        c.full,
+                        c.service
+                    );
+                }
+            }
             return Ok(());
         }
         ensure!(key.len() == 32, "invalid PeerPort key length");
@@ -788,5 +927,127 @@ mod tests {
             ),
             InboundP2pDecision::None
         );
+    }
+
+    // respond_peer_port itself needs a live actor/socket, so the duplicate
+    // branch's atomic reply + MediaActor key sync lives in
+    // commit_duplicate_peer_port_key and is tested directly here.
+    #[tokio::test]
+    async fn duplicate_peer_port_encrypted_new_key_syncs_media_and_trans_key() {
+        let mut trans_key = Zeroizing::new(vec![1u8; 32]);
+        let (key_tx, mut key_rx) = tokio::sync::watch::channel(None);
+        let tx = key_tx.clone();
+        let (port, key_match, action) = commit_duplicate_peer_port_key(
+            &mut trans_key,
+            &[2u8; 32],
+            true,
+            59593,
+            |_| Ok(()),
+            |new_key| async move {
+                tx.send(Some(new_key))
+                    .map_err(|_| anyhow::anyhow!("closed"))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(port, 59593);
+        assert!(!key_match);
+        assert_eq!(action, DuplicatePeerPortKeyAction::UpdateFromEncrypted);
+        assert!(key_rx.has_changed().unwrap());
+        let media_key = key_rx.borrow_and_update().clone().unwrap();
+        assert_eq!(trans_key.as_slice(), &[2u8; 32]);
+        assert_eq!(media_key.as_slice(), trans_key.as_slice());
+    }
+
+    #[tokio::test]
+    async fn duplicate_peer_port_queue_failure_keeps_old_key_and_skips_media_sync() {
+        let mut trans_key = Zeroizing::new(vec![1u8; 32]);
+        let (key_tx, key_rx) = tokio::sync::watch::channel(None);
+        let tx = key_tx.clone();
+        let res = commit_duplicate_peer_port_key(
+            &mut trans_key,
+            &[2u8; 32],
+            true,
+            59593,
+            |_| Err(anyhow::anyhow!("queue full")),
+            |new_key| async move {
+                tx.send(Some(new_key))
+                    .map_err(|_| anyhow::anyhow!("closed"))
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(trans_key.as_slice(), &[1u8; 32]);
+        assert!(!key_rx.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn duplicate_peer_port_plaintext_new_key_keeps_trans_key_and_port() {
+        let mut trans_key = Zeroizing::new(vec![1u8; 32]);
+        let (key_tx, key_rx) = tokio::sync::watch::channel(None);
+        let tx = key_tx.clone();
+        let (port, key_match, action) = commit_duplicate_peer_port_key(
+            &mut trans_key,
+            &[2u8; 32],
+            false,
+            59593,
+            |_| Ok(()),
+            |new_key| async move {
+                tx.send(Some(new_key))
+                    .map_err(|_| anyhow::anyhow!("closed"))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(port, 59593);
+        assert!(!key_match);
+        assert_eq!(action, DuplicatePeerPortKeyAction::KeepRejectPlaintext);
+        assert_eq!(trans_key.as_slice(), &[1u8; 32]);
+        assert!(!key_rx.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn duplicate_peer_port_matching_key_keeps_trans_key() {
+        for from_encrypted_frame in [true, false] {
+            let mut trans_key = Zeroizing::new(vec![1u8; 32]);
+            let (key_tx, key_rx) = tokio::sync::watch::channel(None);
+            let tx = key_tx.clone();
+            let (port, key_match, action) = commit_duplicate_peer_port_key(
+                &mut trans_key,
+                &[1u8; 32],
+                from_encrypted_frame,
+                59593,
+                |_| Ok(()),
+                |new_key| async move {
+                    tx.send(Some(new_key))
+                        .map_err(|_| anyhow::anyhow!("closed"))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(port, 59593);
+            assert!(key_match);
+            assert_eq!(action, DuplicatePeerPortKeyAction::KeepMatching);
+            assert_eq!(trans_key.as_slice(), &[1u8; 32]);
+            assert!(!key_rx.has_changed().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_peer_port_rejects_invalid_key_length_without_mutating() {
+        for from_encrypted_frame in [true, false] {
+            let mut trans_key = Zeroizing::new(vec![1u8; 32]);
+            let res = commit_duplicate_peer_port_key(
+                &mut trans_key,
+                &[2u8; 16],
+                from_encrypted_frame,
+                59593,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(trans_key.as_slice(), &[1u8; 32]);
+        }
     }
 }

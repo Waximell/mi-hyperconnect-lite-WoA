@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -161,8 +161,109 @@ struct SharedClipboardState {
     last_text: Arc<Mutex<String>>,
     last_img_hash: Arc<AtomicU64>,
     last_seq: Arc<AtomicU32>,
+    in_flight_writes: Arc<AtomicUsize>,
     #[cfg(not(windows))]
     baseline_pending: Arc<AtomicBool>,
+}
+
+struct InFlightWriteGuard(Arc<AtomicUsize>);
+impl InFlightWriteGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+impl Drop for InFlightWriteGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClipWriteOutcome {
+    Written { seq: Option<u32> },
+    Cancelled,
+    Busy(String),
+    Failed(String),
+}
+
+fn classify_arboard_error(err: arboard::Error) -> ClipWriteOutcome {
+    match err {
+        arboard::Error::ClipboardOccupied => ClipWriteOutcome::Busy(err.to_string()),
+        other => ClipWriteOutcome::Failed(other.to_string()),
+    }
+}
+
+fn apply_text_write_outcome(
+    last_text: &Mutex<String>,
+    last_seq: &AtomicU32,
+    text: &str,
+    outcome: &ClipWriteOutcome,
+) -> bool {
+    let ClipWriteOutcome::Written { seq } = outcome else {
+        return false;
+    };
+    *lock_unpoisoned(last_text) = text.to_owned();
+    if let Some(s) = seq {
+        last_seq.store(*s, Ordering::Release);
+    }
+    true
+}
+
+fn apply_image_write_outcome(
+    last_text: &Mutex<String>,
+    last_img_hash: &AtomicU64,
+    last_seq: &AtomicU32,
+    digest: u64,
+    outcome: &ClipWriteOutcome,
+) -> bool {
+    let ClipWriteOutcome::Written { seq } = outcome else {
+        return false;
+    };
+    last_img_hash.store(digest, Ordering::Release);
+    *lock_unpoisoned(last_text) = String::new();
+    if let Some(s) = seq {
+        last_seq.store(*s, Ordering::Release);
+    }
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LogoutOutcome {
+    cleaned: bool,
+    log_message: String,
+}
+
+fn format_logout_outcome(
+    index_ok: bool,
+    remove_ok: bool,
+    dir_removed: bool,
+    residual_active: Option<&str>,
+) -> LogoutOutcome {
+    if index_ok && remove_ok && dir_removed && residual_active.is_none() {
+        LogoutOutcome {
+            cleaned: true,
+            log_message: "已退出当前小米账号并清理本机证书。".into(),
+        }
+    } else {
+        let mut reasons = Vec::new();
+        if !index_ok {
+            reasons.push("账号索引读写失败");
+        }
+        if !remove_ok || !dir_removed {
+            reasons.push("本机凭证目录未完全删除");
+        }
+        if residual_active.is_some() {
+            reasons.push("仍检测到激活的本机账号记录");
+        }
+        LogoutOutcome {
+            cleaned: false,
+            log_message: format!(
+                "已断开当前会话，但本机凭证清理未完成（{}），请检查文件占用后重试退出。",
+                reasons.join("；")
+            ),
+        }
+    }
 }
 
 enum ConfigSaveMsg {
@@ -231,6 +332,326 @@ fn is_deletable_update_info_file(metadata: &std::fs::Metadata) -> bool {
         deletable && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
     };
     deletable
+}
+
+fn is_symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Whether startup autostart reconciliation must write anything.
+/// `registration` is `Some(true)` when an entry pointing at the current exe
+/// already exists, `Some(false)` when an entry exists but points elsewhere
+/// (or is a dangling residual), and `None` when nothing is registered.
+/// `autostart::set_enabled` itself is not idempotent (it always rewrites the
+/// registry value / `.desktop` file), so the guard lives here.
+fn autostart_write_needed(enabled: bool, registration: Option<bool>) -> bool {
+    if enabled {
+        registration != Some(true)
+    } else {
+        registration.is_some()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn current_autostart_registration() -> std::io::Result<Option<bool>> {
+    use std::{
+        io::Read,
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe()?;
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let reg_exe = PathBuf::from(root).join("System32").join("reg.exe");
+    let mut child = Command::new(reg_exe)
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "MiHyperConnectLite",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = pipe.read_to_end(&mut out);
+            out
+        })
+    });
+    // Bounded wait (mirrors `autostart::run_reg`): reconciliation is
+    // awaited during daemon startup and must never hang it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "reg query autostart timed out after 5s",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+    };
+    if !status.success() {
+        // `reg query` exits non-zero when the value is absent.
+        return Ok(None);
+    }
+    let stdout = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout);
+    let expected = format!("\"{}\" --daemon", exe.display());
+    Ok(Some(stdout.contains(&expected)))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_file() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("autostart").join("mi-hyperconnect.desktop"))
+}
+
+#[cfg(target_os = "linux")]
+fn current_autostart_registration() -> std::io::Result<Option<bool>> {
+    let exe = std::env::current_exe()?;
+    let file = linux_autostart_file().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "cannot locate ~/.config")
+    })?;
+    // Must stay byte-identical to the content `autostart::set_enabled`
+    // writes, otherwise every startup would rewrite the file.
+    let expected = format!(
+        "[Desktop Entry]\nType=Application\nName=Mi HyperConnect Lite\nExec=\"{}\" --daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=false\n",
+        exe.display()
+    );
+    match std::fs::read_to_string(&file) {
+        Ok(content) => Ok(Some(content == expected)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling symlink still counts as a residual registration.
+            if std::fs::symlink_metadata(&file).is_ok() {
+                Ok(Some(false))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn current_autostart_registration() -> std::io::Result<Option<bool>> {
+    // `autostart::set_enabled` is a no-op on other platforms.
+    Ok(None)
+}
+
+/// Startup reconciliation for the persisted `auto_start` preference (F1):
+/// the default is `true`, but registration previously only happened when a
+/// settings save changed the value, so a fresh install never registered.
+/// Runs only from the primary daemon (`run_startup_cleanup == true`) and
+/// writes only when unregistered / the exe path changed / a residual entry
+/// must be removed for `auto_start == false`.
+fn reconcile_autostart(enabled: bool) {
+    match current_autostart_registration() {
+        Ok(registration) if !autostart_write_needed(enabled, registration) => {
+            tracing::debug!("开机自启注册状态已与设置一致（enabled={enabled}），跳过写入");
+            return;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!("检查开机自启注册状态失败，将直接对账：{err}");
+        }
+    }
+    mi_core::warn_on_err!(
+        crate::autostart::set_enabled(enabled),
+        "启动时对账开机自启设置失败"
+    );
+    #[cfg(target_os = "linux")]
+    if !enabled
+        && let Some(file) = linux_autostart_file()
+        && std::fs::symlink_metadata(&file).is_ok()
+    {
+        // `set_enabled(false)` only removes the file when `exists()` (which
+        // follows links) is true, so clear a dangling-symlink residual here.
+        mi_core::warn_on_err!(std::fs::remove_file(&file), "清理残留开机自启文件失败");
+    }
+}
+
+/// Old versions stored clipboard payloads directly under
+/// `clipboard-cache/<uuid>/`; the current layout uses the known
+/// inbound/outbound subdirectories. Only hyphenated-UUID directory names
+/// count as legacy leftovers.
+fn is_legacy_clipboard_uuid_dir_name(name: &str) -> bool {
+    name.len() == 36 && uuid::Uuid::parse_str(name).is_ok()
+}
+
+fn remove_dir_tree_without_following_links(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&metadata) {
+                // Never delete through a link; leaving it also keeps the
+                // parent directory in place, which is the safe outcome.
+                continue;
+            }
+            if metadata.is_dir() {
+                remove_dir_tree_without_following_links(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Startup cleanup of legacy `clipboard-cache/<uuid>/` directories
+/// (D-4c-1), excluding the current inbound/outbound subdirectories and
+/// skipping symlinks / Windows reparse points entirely.
+fn remove_legacy_clipboard_cache_dirs(cache_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(cache_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if [
+            "inbound",
+            "outbound",
+            mi_core::clipboard::INBOUND_CACHE_SUBDIR,
+            mi_core::clipboard::OUTBOUND_IMAGE_CACHE_SUBDIR,
+        ]
+        .contains(&name)
+            || !is_legacy_clipboard_uuid_dir_name(name)
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() || is_symlink_or_reparse(&metadata) {
+            continue;
+        }
+        tracing::info!("清理旧版剪贴板缓存目录：{}", path.display());
+        remove_dir_tree_without_following_links(&path);
+    }
+}
+
+/// User-facing message for a declined incoming offer (F2, scheme A). On
+/// Windows a real confirm popup exists, so `false` means the user (or its
+/// timeout) rejected; on Linux there is no confirm popup yet and the stub
+/// fails closed, which must not be reported as a user rejection.
+fn incoming_offer_declined_message(peer: &str) -> String {
+    if cfg!(target_os = "linux") {
+        format!(
+            "已拒收来自 {peer} 的文件传输：Linux 暂无确认弹窗，已按安全默认拒收；如需接收，请在设置中开启「自动接收来文件」后让对端重发。"
+        )
+    } else if cfg!(target_os = "windows") {
+        format!("已拒绝来自 {peer} 的文件传输。")
+    } else {
+        format!(
+            "已拒收来自 {peer} 的文件传输：当前平台暂无确认弹窗，已按安全默认拒收；如需接收，请在设置中开启「自动接收来文件」后让对端重发。"
+        )
+    }
+}
+
+/// Produced in core (`session/actor/sdk.rs`); the daemon only annotates it
+/// at the status/error-text layer.
+const SDK_MEDIA_ASSOCIATION_TIMEOUT: &str = "SDK media association timed out";
+/// Produced in core (`features/mishare/receive.rs`) when KCP succeeds but the
+/// phone cannot open any inbound MiExpress TCP lane back to the PC.
+const MIEXPRESS_TCP_CONNECT_TIMEOUT: &str =
+    "timed out waiting for phone to connect MiExpress TCP channel";
+
+fn append_high_speed_transfer_hint(
+    err: &str,
+    high_speed_transfer: bool,
+    peer_is_default_gateway: bool,
+) -> String {
+    if high_speed_transfer
+        || peer_is_default_gateway
+        || !err.contains(SDK_MEDIA_ASSOCIATION_TIMEOUT)
+        || err.contains("高速传输")
+    {
+        return err.to_owned();
+    }
+    format!("{err}。如与手机在同一路由器下，可尝试在设置中开启「高速传输（Wi-Fi 直连）」后重试")
+}
+
+/// Annotate inbound UDP/TCP timeouts with actionable direction-specific
+/// triage guidance while preserving the existing high-speed-transfer hint.
+fn append_inbound_timeout_hint(
+    err: &str,
+    high_speed_transfer: bool,
+    peer_is_default_gateway: bool,
+) -> String {
+    if err.contains(MIEXPRESS_TCP_CONNECT_TIMEOUT) && !err.contains("入站 TCP") {
+        return format!(
+            "{err}。控制通道已连通但手机无法连入电脑入站 TCP，请运行防火墙放行脚本、确认网络为专用网络，并关闭路由器 AP 隔离或代理 TUN 后重试"
+        );
+    }
+    if err.contains(SDK_MEDIA_ASSOCIATION_TIMEOUT) {
+        let base =
+            append_high_speed_transfer_hint(err, high_speed_transfer, peer_is_default_gateway);
+        if !base.contains("入站 UDP") {
+            return format!(
+                "{base}（可能为入站 UDP 未到达或密钥不匹配：请同时检查 Windows 防火墙入站规则、公用网络配置及代理 TUN）"
+            );
+        }
+        return base;
+    }
+    err.to_owned()
+}
+
+/// Annotate an SDK association or MiExpress TCP timeout with actionable
+/// inbound troubleshooting hints (#15/#18/#20). The gateway lookup only runs
+/// for `SDK media association timed out` when high-speed transfer is off.
+fn error_with_high_speed_transfer_hint(
+    err: &str,
+    high_speed_transfer: bool,
+    local_ip: Ipv4Addr,
+    peer_ip: Ipv4Addr,
+) -> String {
+    if err.contains(MIEXPRESS_TCP_CONNECT_TIMEOUT) {
+        return append_inbound_timeout_hint(err, high_speed_transfer, false);
+    }
+    if !err.contains(SDK_MEDIA_ASSOCIATION_TIMEOUT) {
+        return err.to_owned();
+    }
+    let peer_is_gateway =
+        !high_speed_transfer && discovery::is_peer_default_gateway(local_ip, peer_ip);
+    append_inbound_timeout_hint(err, high_speed_transfer, peer_is_gateway)
 }
 
 /// How one enabled period of a per-peer clipboard task ended.
@@ -458,6 +879,7 @@ impl SharedClipboardState {
             // Baseline to current OS clipboard sequence number so pre-existing clipboard
             // contents are never broadcast on startup or first connect.
             last_seq: Arc::new(AtomicU32::new(current_os_clipboard_seq())),
+            in_flight_writes: Arc::new(AtomicUsize::new(0)),
             #[cfg(not(windows))]
             baseline_pending: Arc::new(AtomicBool::new(true)),
         }
@@ -611,39 +1033,52 @@ fn should_retry_cached_send_session(offer_dispatched_or_progressed: bool, err: &
         .any(|marker| lower.contains(marker) || err.contains(marker))
 }
 
-/// Read the `update_source` currently persisted on disk, if the config file
-/// exists and parses. Returns `None` on any read/parse failure so callers
-/// can fall back to the daemon's in-memory value.
+/// Read the config currently persisted on disk, if the file exists and
+/// parses. Returns `None` on any read/parse failure so callers can fall
+/// back to the daemon's in-memory values.
 ///
 /// `AppConfig::load()` cannot be used for this: it returns `Self` (never an
 /// error) and silently substitutes safe-fallback defaults
-/// (`update_source = GitHub`) for a corrupt/unreadable file, which would
-/// clobber a persisted `Mirror` choice exactly like the stale-memory bug
-/// this guards against.
-fn read_disk_update_source_from(path: &Path) -> Option<UpdateSource> {
+/// (`update_source = GitHub`, `send_success_count = 0`,
+/// `star_prompt_dismissed = false`) for a corrupt/unreadable file, which
+/// would clobber persisted values exactly like the stale-memory bugs this
+/// guards against.
+fn read_disk_config_from(path: &Path) -> Option<AppConfig> {
     let bytes = std::fs::read(path).ok()?;
-    let cfg: AppConfig = serde_json::from_slice(&bytes).ok()?;
-    Some(cfg.update_source)
+    serde_json::from_slice(&bytes).ok()
 }
 
-fn read_disk_update_source() -> Option<UpdateSource> {
-    read_disk_update_source_from(&paths::config_file())
+fn read_disk_config() -> Option<AppConfig> {
+    read_disk_config_from(&paths::config_file())
 }
 
-/// Merge the on-disk `update_source` into a config about to be persisted.
+/// Merge disk-owned fields into a config about to be persisted / kept in
+/// daemon memory:
 ///
-/// The standalone update window writes `update_source` straight to disk via
-/// `AppConfig::save_update_source` without notifying the daemon, so both
-/// the settings page's `next` and the daemon's in-memory `current` may hold
-/// a stale value; the disk value is the only fresh one. When the disk read
-/// failed (`disk == None`), fall back to `fallback` (the daemon's current
-/// in-memory value), never to `next`'s possibly-stale copy.
-fn merge_update_source_from_disk(
+/// - `update_source`: the standalone update window writes it straight to
+///   disk via `AppConfig::save_update_source` without notifying the
+///   daemon, so both the settings page's `next` and the daemon's in-memory
+///   copy may be stale; the disk value is the only fresh one. When the
+///   disk read failed (`disk == None`), fall back to `fallback_source`
+///   (the daemon's current in-memory value), never to `next`'s
+///   possibly-stale copy.
+/// - `send_success_count` / `star_prompt_dismissed` (D-S1): other
+///   processes update these directly on disk
+///   (`AppConfig::record_send_success` / `dismiss_star_prompt`) without
+///   notifying the daemon, so merge monotonically —
+///   `count = max(disk, mem)`, `dismissed = disk || mem` — instead of
+///   letting a stale daemon copy resurrect the Star prompt or rewind the
+///   counter.
+fn merge_disk_config_fields(
     mut next: AppConfig,
-    disk: Option<UpdateSource>,
-    fallback: UpdateSource,
+    disk: Option<&AppConfig>,
+    fallback_source: UpdateSource,
 ) -> AppConfig {
-    next.update_source = disk.unwrap_or(fallback);
+    next.update_source = disk.map(|d| d.update_source).unwrap_or(fallback_source);
+    if let Some(disk) = disk {
+        next.send_success_count = next.send_success_count.max(disk.send_success_count);
+        next.star_prompt_dismissed = next.star_prompt_dismissed || disk.star_prompt_dismissed;
+    }
     next
 }
 
@@ -695,12 +1130,24 @@ where
                 // Destructive startup cleanup (including shared cache pruning) MUST only run from
                 // the primary daemon instance (after `single_instance::acquire_daemon()` succeeded).
                 if run_startup_cleanup {
+                    // Reconcile autostart registration with the persisted
+                    // preference once at primary-daemon startup (F1), not
+                    // only when a settings save changes `auto_start`.
+                    // Awaited so a settings toggle racing startup cannot be
+                    // overwritten by a stale reconciliation afterwards.
+                    let initial_auto_start = initial_config.auto_start;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        reconcile_autostart(initial_auto_start);
+                    })
+                    .await;
                     let prune_inbound = cache_dir.join(mi_core::clipboard::INBOUND_CACHE_SUBDIR);
                     let prune_outbound =
                         cache_dir.join(mi_core::clipboard::OUTBOUND_IMAGE_CACHE_SUBDIR);
+                    let legacy_cache_root = cache_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         mi_core::clipboard::prune_cache_dir(&prune_inbound);
                         mi_core::clipboard::prune_cache_dir(&prune_outbound);
+                        remove_legacy_clipboard_cache_dirs(&legacy_cache_root);
                     })
                     .await;
                     let emit_cleanup = emit.clone();
@@ -804,21 +1251,26 @@ where
                         let save_res = if do_full {
                             let latest = lock_unpoisoned(&cfg_writer).clone();
                             tokio::task::spawn_blocking(move || {
-                                // Re-merge `update_source` from disk at the last
-                                // moment before writing: the standalone update
-                                // window persists it directly to disk without
-                                // notifying the daemon, so the in-memory copy may
-                                // be stale and must not clobber the disk value.
-                                // Disk-read failure falls back to the in-memory
-                                // value. The merged value is returned so the
-                                // daemon memory can be refreshed after the save.
+                                // Re-merge disk-owned fields at the last moment
+                                // before writing: the standalone update window
+                                // persists `update_source` directly to disk and
+                                // other processes update `send_success_count` /
+                                // `star_prompt_dismissed` there, all without
+                                // notifying the daemon, so the in-memory copy
+                                // may be stale and must not clobber the disk
+                                // values. Disk-read failure falls back to the
+                                // in-memory values. The merged values are
+                                // returned so daemon memory can be refreshed
+                                // after the save.
                                 let fallback = latest.update_source;
-                                let latest = merge_update_source_from_disk(
-                                    latest,
-                                    read_disk_update_source(),
-                                    fallback,
+                                let disk = read_disk_config();
+                                let latest =
+                                    merge_disk_config_fields(latest, disk.as_ref(), fallback);
+                                let merged_fields = (
+                                    latest.update_source,
+                                    latest.send_success_count,
+                                    latest.star_prompt_dismissed,
                                 );
-                                let merged_source = latest.update_source;
                                 let res = latest.save();
                                 if do_autostart {
                                     mi_core::warn_on_err!(
@@ -832,7 +1284,7 @@ where
                                         "更新右键菜单设置失败"
                                     );
                                 }
-                                (res, Some(merged_source))
+                                (res, Some(merged_fields))
                             })
                             .await
                         } else {
@@ -852,12 +1304,19 @@ where
                             .await
                         };
                         match save_res {
-                            Ok((Ok(()), merged_source)) => {
-                                // Refresh only `update_source` in daemon memory
-                                // from the value actually persisted, so a later
-                                // settings save starts from the disk truth.
-                                if let Some(source) = merged_source {
-                                    lock_unpoisoned(&cfg_writer).update_source = source;
+                            Ok((Ok(()), merged_fields)) => {
+                                // Refresh the disk-owned fields in daemon
+                                // memory from the values actually persisted,
+                                // so a later settings save starts from the
+                                // disk truth. Count/dismissed merge
+                                // monotonically in case memory moved on
+                                // while the save was in flight.
+                                if let Some((source, count, dismissed)) = merged_fields {
+                                    let mut g = lock_unpoisoned(&cfg_writer);
+                                    g.update_source = source;
+                                    g.send_success_count = g.send_success_count.max(count);
+                                    g.star_prompt_dismissed =
+                                        g.star_prompt_dismissed || dismissed;
                                 }
                             }
                             Ok((Err(err), _)) => {
@@ -1113,6 +1572,7 @@ where
                                     let dev_name = lock_unpoisoned(&cfg).device_name.clone();
                                     let (receive_task, clipboard_task) = spawn_peer_workers(
                                         key,
+                                        ep.local_ip,
                                         &sess,
                                         ep.name.clone(),
                                         dev_name,
@@ -1144,6 +1604,12 @@ where
                                     let attempts = connect_backoff.get(&key).map(|(n, _)| *n + 1).unwrap_or(1);
                                     let wait_secs = (1u64 << attempts.min(4)).min(15);
                                     connect_backoff.insert(key, (attempts, Instant::now() + Duration::from_secs(wait_secs)));
+                                    let err = error_with_high_speed_transfer_hint(
+                                        &err,
+                                        lock_unpoisoned(&cfg).high_speed_transfer,
+                                        ep.local_ip,
+                                        ep.ip,
+                                    );
                                     tracing::warn!("connect {} ({}:{}) failed (retry in {wait_secs}s): {err}", ep.name, key.0, key.1);
                                     if sessions.is_empty() {
                                         emit(DaemonEvent::SessionState(format!(
@@ -1544,13 +2010,79 @@ where
                                     cb_state.reset_baseline();
                                     connecting.clear();
                                     connect_backoff.clear();
-                                    if let Some((rec, _)) = active_account.take() {
-                                        mi_core::warn_on_err!(store.remove(&rec.id), "删除本机账号凭证失败");
+                                    // Remove the account that would auto-online
+                                    // on next startup: normally the in-memory
+                                    // active account, but if loading it failed
+                                    // earlier (`active_account == None`) the
+                                    // on-disk active record must still go, or
+                                    // logout would silently resurrect it.
+                                    // `AccountStore::remove` sets `active_id`
+                                    // to `None` (never falls back to another
+                                    // stored account) and leaves the shared
+                                    // `install-id` untouched.
+                                    let mut index_ok = true;
+                                    let mut remove_ok = true;
+                                    let mut dir_removed = true;
+                                    let logout_id = match active_account.take() {
+                                        Some((rec, _)) => Some(rec.id),
+                                        None => match store.active_id() {
+                                            Ok(id) => id,
+                                            Err(err) => {
+                                                index_ok = false;
+                                                tracing::warn!(
+                                                    "退出登录时读取本机账号索引失败: {err:#}"
+                                                );
+                                                None
+                                            }
+                                        },
+                                    };
+                                    if let Some(id) = logout_id {
+                                        if let Err(err) = store.remove(&id) {
+                                            remove_ok = false;
+                                            tracing::warn!("删除本机账号凭证失败: {err:#}");
+                                        }
+                                        dir_removed = store
+                                            .account_dir(&id)
+                                            .map(|dir| !dir.exists())
+                                            .unwrap_or(false);
                                     }
+                                    // Confirm no residual account will
+                                    // auto-online: after logout the index must
+                                    // have no active record. Any other stored
+                                    // account stays inactive until an explicit
+                                    // sign-in; it is not deleted here.
+                                    let residual_active = match store.active_id() {
+                                        Ok(None) => None,
+                                        Ok(Some(residual)) => {
+                                            tracing::warn!(
+                                                "退出登录后仍存在激活账号记录（{residual}），下次启动可能自动上线"
+                                            );
+                                            Some(residual)
+                                        }
+                                        Err(err) => {
+                                            index_ok = false;
+                                            tracing::warn!(
+                                                "退出登录后校验本机账号索引失败: {err:#}"
+                                            );
+                                            None
+                                        }
+                                    };
+                                    let logout_outcome = format_logout_outcome(
+                                        index_ok,
+                                        remove_ok,
+                                        dir_removed,
+                                        residual_active.as_deref(),
+                                    );
                                     emit(DaemonEvent::AccountUpdated(None));
                                     emit(DaemonEvent::ConnectedPeersUpdated(Vec::new()));
-                                    emit(DaemonEvent::SessionState("未登录".into()));
-                                    emit(DaemonEvent::Log("已退出当前小米账号并清理本机证书。".into()));
+                                    emit(DaemonEvent::SessionState(
+                                        if logout_outcome.cleaned {
+                                            "未登录".into()
+                                        } else {
+                                            "已断开（凭证清理未完成）".into()
+                                        },
+                                    ));
+                                    emit(DaemonEvent::Log(logout_outcome.log_message));
                                 }
                                 DaemonCommand::RefreshDevices => {
                                     emit(DaemonEvent::Log("正在刷新局域网小米设备…".into()));
@@ -1721,6 +2253,13 @@ where
                                                         );
                                                         return;
                                                     }
+                                                    let e = error_with_high_speed_transfer_hint(
+                                                        &e,
+                                                        lock_unpoisoned(&cfg_s)
+                                                            .high_speed_transfer,
+                                                        ep.local_ip,
+                                                        ep.ip,
+                                                    );
                                                     let msg = format!("发送建连失败：{e}");
                                                     tracing::error!("{msg}");
                                                     emit_s(DaemonEvent::Log(msg.clone()));
@@ -1861,6 +2400,12 @@ where
                                             return;
                                         }
                                         if let Some(err_msg) = err {
+                                            let err_msg = error_with_high_speed_transfer_hint(
+                                                &err_msg,
+                                                lock_unpoisoned(&cfg_s).high_speed_transfer,
+                                                ep.local_ip,
+                                                ep.ip,
+                                            );
                                             tracing::error!("MiShare send failed: {err_msg}");
                                             emit_s(DaemonEvent::Log(format!("发送失败：{err_msg}")));
                                             emit_send_terminal(
@@ -1884,26 +2429,33 @@ where
                                         sync_change,
                                         device_name_change,
                                     ) = {
-                                        // `update_source` is owned by the standalone
-                                        // update window, which writes it straight to
-                                        // disk without notifying the daemon; neither
+                                        // Disk-owned fields (`update_source`,
+                                        // `send_success_count`,
+                                        // `star_prompt_dismissed`) are written
+                                        // straight to disk by other processes
+                                        // without notifying the daemon; neither
                                         // `new_cfg` nor the daemon memory can be
-                                        // trusted for it. Read the disk value (outside
-                                        // the cfg lock) and merge it in, falling back
-                                        // to the current in-memory value only when the
-                                        // disk read fails. The cfg writer re-merges
-                                        // right before persisting to close the race
-                                        // with a concurrent update-window write.
-                                        let disk_source = read_disk_update_source();
+                                        // trusted for them. Re-read disk (outside
+                                        // the cfg lock) and merge monotonically:
+                                        // `count = max(disk, mem)`,
+                                        // `dismissed = disk || mem`. The cfg
+                                        // writer re-merges right before
+                                        // persisting to close the race with a
+                                        // concurrent direct-to-disk write.
+                                        let disk = read_disk_config();
                                         let mut g = lock_unpoisoned(&cfg);
                                         let prev_sync = g.clipboard_sync_enabled;
                                         let prev_device_name = g.device_name.clone();
                                         let clean = sanitize_updated_config(new_cfg, &g);
-                                        let clean = merge_update_source_from_disk(
+                                        let mut clean = merge_disk_config_fields(
                                             clean,
-                                            disk_source,
+                                            disk.as_ref(),
                                             g.update_source,
                                         );
+                                        clean.send_success_count =
+                                            clean.send_success_count.max(g.send_success_count);
+                                        clean.star_prompt_dismissed =
+                                            clean.star_prompt_dismissed || g.star_prompt_dismissed;
                                         let a = g.auto_start != clean.auto_start;
                                         let s = g.show_shell_menu != clean.show_shell_menu;
                                         let re_sync = should_baseline_on_sync_enable(
@@ -2082,6 +2634,7 @@ pub fn expand_send_paths(inputs: Vec<PathBuf>) -> Vec<PathBuf> {
 #[allow(clippy::too_many_arguments)]
 fn spawn_peer_workers<F>(
     key: PeerKey,
+    local_ip: Ipv4Addr,
     session: &Session,
     peer_label: String,
     device_name: String,
@@ -2112,6 +2665,8 @@ where
         let emit_r = emit_r.clone();
         let peer_r = peer_r.clone();
         let confirm_r = confirm_r.clone();
+        let local_ip_r = local_ip;
+        let peer_ip_r = key.0;
         async move {
             let dir_label = format!("来自 {peer_r}");
             loop {
@@ -2173,7 +2728,7 @@ where
                         if err.contains("confirmation callback is required") {
                             tracing::info!("MiShare receive paused cleanly ({peer_r}): {err}");
                             emit_r(DaemonEvent::Log(format!(
-                                "已暂停来自 {peer_r} 的自动接收：未配置确认弹窗且未开启自动接收。"
+                                "已拒收来自 {peer_r} 的文件传输：暂无确认弹窗且未开启自动接收，已按安全默认拒收；如需接收，请在设置中开启「自动接收来文件」后让对端重发。"
                             )));
                             while !sess_r.is_closed() && !auto_accept_r.load(Ordering::Acquire) {
                                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2182,17 +2737,21 @@ where
                         }
                         if err.contains("declined by user") {
                             tracing::info!("MiShare receive declined ({peer_r}): {err}");
-                            emit_r(DaemonEvent::Log(format!(
-                                "已拒绝来自 {peer_r} 的文件传输。"
-                            )));
+                            emit_r(DaemonEvent::Log(incoming_offer_declined_message(&peer_r)));
                             break;
                         }
+                        let err = error_with_high_speed_transfer_hint(
+                            err,
+                            lock_unpoisoned(&cfg_r).high_speed_transfer,
+                            local_ip_r,
+                            peer_ip_r,
+                        );
                         tracing::error!("MiShare receive failed ({peer_r}): {err}");
                         emit_r(DaemonEvent::Log(format!("接收失败 ({peer_r})：{err}")));
                         if show_popup {
-                            emit_r(DaemonEvent::TransferUpdated(Some(map_transfer_event(
-                                &dir_label, &ev, true,
-                            ))));
+                            let mut snapshot = map_transfer_event(&dir_label, &ev, true);
+                            snapshot.status = err;
+                            emit_r(DaemonEvent::TransferUpdated(Some(snapshot)));
                         }
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         break;
@@ -2342,67 +2901,65 @@ where
                                 if epoch_cb.load(Ordering::Acquire) != peer_epoch {
                                     break;
                                 }
-                                {
-                                    let mut guard = lock_unpoisoned(&cb_state.last_text);
-                                    if *guard == text {
-                                        continue;
-                                    }
-                                    *guard = text.clone();
+                                if *lock_unpoisoned(&cb_state.last_text) == text {
+                                    continue;
                                 }
                                 let (preview, meta) = clip_text_preview(&text);
                                 let text_for_cb = text.clone();
                                 let epoch_cb_w = epoch_cb.clone();
                                 let cfg_w = cfg.clone();
-                                let seq_after = tokio::task::spawn_blocking(move || {
-                                    if epoch_cb_w.load(Ordering::Acquire) != peer_epoch
-                                        || !lock_unpoisoned(&cfg_w).clipboard_sync_enabled
-                                    {
-                                        return None;
-                                    }
-                                    #[cfg(windows)]
-                                    let mut wrote_ok = false;
-                                    if let Ok(mut sys_cb) = arboard::Clipboard::new() {
-                                        #[cfg(windows)]
+                                let _in_flight = InFlightWriteGuard::new(cb_state.in_flight_writes.clone());
+                                let write_outcome = tokio::task::spawn_blocking(move || {
+                                    let mut attempt = 0u8;
+                                    loop {
+                                        if epoch_cb_w.load(Ordering::Acquire) != peer_epoch
+                                            || !lock_unpoisoned(&cfg_w).clipboard_sync_enabled
                                         {
-                                            use arboard::SetExtWindows;
-                                            let res = sys_cb
-                                                .set()
-                                                .exclude_from_monitoring()
-                                                .exclude_from_cloud()
-                                                .exclude_from_history()
-                                                .text(text_for_cb);
-                                            wrote_ok = res.is_ok();
-                                            mi_core::warn_on_err!(res, "写入系统文本剪贴板失败");
+                                            return ClipWriteOutcome::Cancelled;
                                         }
-                                        #[cfg(not(windows))]
-                                        mi_core::warn_on_err!(
-                                            sys_cb.set_text(text_for_cb),
-                                            "写入系统文本剪贴板失败"
-                                        );
-                                    }
-                                    #[cfg(windows)]
-                                    {
-                                        if wrote_ok {
-                                            // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
-                                            Some(unsafe { win_clip::GetClipboardSequenceNumber() })
-                                        } else {
-                                            None
+                                        let write_res = arboard::Clipboard::new().and_then(|mut sys_cb| {
+                                            #[cfg(windows)]
+                                            {
+                                                use arboard::SetExtWindows;
+                                                sys_cb
+                                                    .set()
+                                                    .exclude_from_monitoring()
+                                                    .exclude_from_cloud()
+                                                    .exclude_from_history()
+                                                    .text(text_for_cb.clone())
+                                            }
+                                            #[cfg(not(windows))]
+                                            {
+                                                sys_cb.set_text(text_for_cb.clone())
+                                            }
+                                        });
+                                        match write_res {
+                                            Ok(()) => {
+                                                #[cfg(windows)]
+                                                let seq = Some(
+                                                    // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
+                                                    unsafe { win_clip::GetClipboardSequenceNumber() },
+                                                );
+                                                #[cfg(not(windows))]
+                                                let seq = None;
+                                                return ClipWriteOutcome::Written { seq };
+                                            }
+                                            Err(err) => {
+                                                let mapped = classify_arboard_error(err);
+                                                if matches!(mapped, ClipWriteOutcome::Busy(_)) && attempt == 0 {
+                                                    attempt = 1;
+                                                    std::thread::sleep(Duration::from_millis(40));
+                                                    continue;
+                                                }
+                                                return mapped;
+                                            }
                                         }
-                                    }
-                                    #[cfg(not(windows))]
-                                    {
-                                        None::<u32>
                                     }
                                 })
                                 .await
-                                .ok()
-                                .flatten();
-                                #[cfg(windows)]
-                                if let Some(seq) = seq_after {
-                                    cb_state.last_seq.store(seq, Ordering::Release);
-                                }
-                                #[cfg(not(windows))]
-                                let _ = seq_after;
+                                .unwrap_or_else(|err| {
+                                    ClipWriteOutcome::Failed(format!("剪贴板写入任务异常: {err}"))
+                                });
                                 if epoch_cb.load(Ordering::Acquire) != peer_epoch {
                                     break;
                                 }
@@ -2410,17 +2967,26 @@ where
                                     outcome = ClipPeerOutcome::Disabled;
                                     break;
                                 }
-                                emit(DaemonEvent::Log(format!(
-                                    "已同步来自 {peer_label} 的文本剪贴板。"
-                                )));
-                                if lock_unpoisoned(&cfg).show_clipboard_popup {
-                                    emit(DaemonEvent::ClipboardToast {
-                                        direction: format!("{peer_label} → 电脑"),
-                                        preview,
-                                        kind: "text".into(),
-                                        meta,
-                                        thumb_path: None,
-                                    });
+                                if apply_text_write_outcome(
+                                    &cb_state.last_text,
+                                    &cb_state.last_seq,
+                                    &text,
+                                    &write_outcome,
+                                ) {
+                                    emit(DaemonEvent::Log(format!(
+                                        "已同步来自 {peer_label} 的文本剪贴板。"
+                                    )));
+                                    if lock_unpoisoned(&cfg).show_clipboard_popup {
+                                        emit(DaemonEvent::ClipboardToast {
+                                            direction: format!("{peer_label} → 电脑"),
+                                            preview,
+                                            kind: "text".into(),
+                                            meta,
+                                            thumb_path: None,
+                                        });
+                                    }
+                                } else if let ClipWriteOutcome::Busy(err) | ClipWriteOutcome::Failed(err) = write_outcome {
+                                    tracing::warn!("写入系统文本剪贴板失败: {err}");
                                 }
                                 // No phone-to-phone relay: inbound content only lands on this
                                 // PC. The central watcher still broadcasts genuine local
@@ -2454,7 +3020,7 @@ where
                                 let Some((w, h, raw, digest, byte_len)) = decoded else {
                                     continue;
                                 };
-                                if cb_state.last_img_hash.swap(digest, Ordering::AcqRel) == digest {
+                                if cb_state.last_img_hash.load(Ordering::Acquire) == digest {
                                     continue;
                                 }
                                 if epoch_cb.load(Ordering::Acquire) != peer_epoch {
@@ -2464,64 +3030,68 @@ where
                                     outcome = ClipPeerOutcome::Disabled;
                                     break;
                                 }
-                                *lock_unpoisoned(&cb_state.last_text) = String::new();
                                 let epoch_cb_w = epoch_cb.clone();
                                 let cfg_w = cfg.clone();
-                                let seq_after = tokio::task::spawn_blocking(move || {
-                                    if epoch_cb_w.load(Ordering::Acquire) != peer_epoch
-                                        || !lock_unpoisoned(&cfg_w).clipboard_sync_enabled
-                                    {
-                                        return None;
-                                    }
-                                    let data = arboard::ImageData {
-                                        width: w as usize,
-                                        height: h as usize,
-                                        bytes: std::borrow::Cow::Owned(raw),
-                                    };
-                                    #[cfg(windows)]
-                                    let mut wrote_ok = false;
-                                    if let Ok(mut sys_cb) = arboard::Clipboard::new() {
-                                        #[cfg(windows)]
+                                let _in_flight = InFlightWriteGuard::new(cb_state.in_flight_writes.clone());
+                                let write_outcome = tokio::task::spawn_blocking(move || {
+                                    let mut attempt = 0u8;
+                                    loop {
+                                        if epoch_cb_w.load(Ordering::Acquire) != peer_epoch
+                                            || !lock_unpoisoned(&cfg_w).clipboard_sync_enabled
                                         {
-                                            use arboard::SetExtWindows;
-                                            let res = sys_cb
-                                                .set()
-                                                .exclude_from_monitoring()
-                                                .exclude_from_cloud()
-                                                .exclude_from_history()
-                                                .image(data);
-                                            wrote_ok = res.is_ok();
-                                            mi_core::warn_on_err!(res, "写入系统图片剪贴板失败");
+                                            return ClipWriteOutcome::Cancelled;
                                         }
-                                        #[cfg(not(windows))]
-                                        mi_core::warn_on_err!(sys_cb.set_image(data), "写入系统图片剪贴板失败");
-                                    }
-                                    #[cfg(windows)]
-                                    {
-                                        if wrote_ok {
-                                            // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
-                                            let seq_written = unsafe { win_clip::GetClipboardSequenceNumber() };
-                                            win_clip::ensure_exclusion_formats(seq_written);
-                                            // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
-                                            Some(unsafe { win_clip::GetClipboardSequenceNumber() })
-                                        } else {
-                                            None
+                                        let data = arboard::ImageData {
+                                            width: w as usize,
+                                            height: h as usize,
+                                            bytes: std::borrow::Cow::Borrowed(raw.as_slice()),
+                                        };
+                                        let write_res = arboard::Clipboard::new().and_then(|mut sys_cb| {
+                                            #[cfg(windows)]
+                                            {
+                                                use arboard::SetExtWindows;
+                                                sys_cb
+                                                    .set()
+                                                    .exclude_from_monitoring()
+                                                    .exclude_from_cloud()
+                                                    .exclude_from_history()
+                                                    .image(data)
+                                            }
+                                            #[cfg(not(windows))]
+                                            {
+                                                sys_cb.set_image(data)
+                                            }
+                                        });
+                                        match write_res {
+                                            Ok(()) => {
+                                                #[cfg(windows)]
+                                                let seq = {
+                                                    // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
+                                                    let seq_written = unsafe { win_clip::GetClipboardSequenceNumber() };
+                                                    win_clip::ensure_exclusion_formats(seq_written);
+                                                    // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
+                                                    Some(unsafe { win_clip::GetClipboardSequenceNumber() })
+                                                };
+                                                #[cfg(not(windows))]
+                                                let seq = None;
+                                                return ClipWriteOutcome::Written { seq };
+                                            }
+                                            Err(err) => {
+                                                let mapped = classify_arboard_error(err);
+                                                if matches!(mapped, ClipWriteOutcome::Busy(_)) && attempt == 0 {
+                                                    attempt = 1;
+                                                    std::thread::sleep(Duration::from_millis(40));
+                                                    continue;
+                                                }
+                                                return mapped;
+                                            }
                                         }
-                                    }
-                                    #[cfg(not(windows))]
-                                    {
-                                        None::<u32>
                                     }
                                 })
                                 .await
-                                .ok()
-                                .flatten();
-                                #[cfg(windows)]
-                                if let Some(seq) = seq_after {
-                                    cb_state.last_seq.store(seq, Ordering::Release);
-                                }
-                                #[cfg(not(windows))]
-                                let _ = seq_after;
+                                .unwrap_or_else(|err| {
+                                    ClipWriteOutcome::Failed(format!("图片剪贴板写入任务异常: {err}"))
+                                });
                                 if epoch_cb.load(Ordering::Acquire) != peer_epoch {
                                     break;
                                 }
@@ -2529,17 +3099,27 @@ where
                                     outcome = ClipPeerOutcome::Disabled;
                                     break;
                                 }
-                                emit(DaemonEvent::Log(format!(
-                                    "已同步来自 {peer_label} 的图片剪贴板。"
-                                )));
-                                if lock_unpoisoned(&cfg).show_clipboard_popup {
-                                    emit(DaemonEvent::ClipboardToast {
-                                        direction: format!("{peer_label} → 电脑"),
-                                        preview: format!("图片 · {w}×{h}"),
-                                        kind: "image".into(),
-                                        meta: format!("{} · 已写入系统剪贴板", format_bytes(byte_len)),
-                                        thumb_path: Some(first_img.path.to_string_lossy().into_owned()),
-                                    });
+                                if apply_image_write_outcome(
+                                    &cb_state.last_text,
+                                    &cb_state.last_img_hash,
+                                    &cb_state.last_seq,
+                                    digest,
+                                    &write_outcome,
+                                ) {
+                                    emit(DaemonEvent::Log(format!(
+                                        "已同步来自 {peer_label} 的图片剪贴板。"
+                                    )));
+                                    if lock_unpoisoned(&cfg).show_clipboard_popup {
+                                        emit(DaemonEvent::ClipboardToast {
+                                            direction: format!("{peer_label} → 电脑"),
+                                            preview: format!("图片 · {w}×{h}"),
+                                            kind: "image".into(),
+                                            meta: format!("{} · 已写入系统剪贴板", format_bytes(byte_len)),
+                                            thumb_path: Some(first_img.path.to_string_lossy().into_owned()),
+                                        });
+                                    }
+                                } else if let ClipWriteOutcome::Busy(err) | ClipWriteOutcome::Failed(err) = write_outcome {
+                                    tracing::warn!("写入系统图片剪贴板失败: {err}");
                                 }
                                 // No phone-to-phone relay (see the text branch above).
                             } else if !content.files.is_empty() {
@@ -2627,6 +3207,9 @@ async fn central_clipboard_watcher_loop<F>(
         if should_baseline_on_sync_enable(was_sync_enabled, sync_enabled) {
             was_sync_enabled = true;
             cb_state.reset_baseline();
+            continue;
+        }
+        if cb_state.in_flight_writes.load(Ordering::Acquire) > 0 {
             continue;
         }
         let watch_epoch = account_epoch_shared.load(Ordering::Acquire);
@@ -3356,6 +3939,88 @@ mod tests {
     }
 
     #[test]
+    fn logout_outcome_reports_clean_or_failure_details() {
+        let ok = format_logout_outcome(true, true, true, None);
+        assert!(ok.cleaned);
+        assert_eq!(ok.log_message, "已退出当前小米账号并清理本机证书。");
+
+        let rm_fail = format_logout_outcome(true, false, false, None);
+        assert!(!rm_fail.cleaned);
+        assert!(rm_fail.log_message.contains("本机凭证目录未完全删除"));
+        assert!(
+            !rm_fail
+                .log_message
+                .contains("已退出当前小米账号并清理本机证书")
+        );
+
+        let residual = format_logout_outcome(true, true, true, Some("10001-pc"));
+        assert!(!residual.cleaned);
+        assert!(residual.log_message.contains("仍检测到激活的本机账号记录"));
+
+        let idx_fail = format_logout_outcome(false, true, true, None);
+        assert!(!idx_fail.cleaned);
+        assert!(idx_fail.log_message.contains("账号索引读写失败"));
+    }
+
+    #[test]
+    fn clip_write_outcome_only_commits_dedup_on_written_and_allows_retry() {
+        let last_text = Mutex::new(String::new());
+        let last_img_hash = AtomicU64::new(0);
+        let last_seq = AtomicU32::new(7);
+
+        // Failed/Busy/Cancelled text writes must not poison `last_text` or `last_seq`.
+        for outcome in [
+            ClipWriteOutcome::Failed("denied".into()),
+            ClipWriteOutcome::Busy("occupied".into()),
+            ClipWriteOutcome::Cancelled,
+        ] {
+            assert!(!apply_text_write_outcome(
+                &last_text, &last_seq, "hello", &outcome
+            ));
+            assert!(last_text.lock().unwrap().is_empty());
+            assert_eq!(last_seq.load(Ordering::Acquire), 7);
+        }
+        // Retrying the same text succeeds and commits dedup + sequence.
+        assert!(apply_text_write_outcome(
+            &last_text,
+            &last_seq,
+            "hello",
+            &ClipWriteOutcome::Written { seq: Some(9) }
+        ));
+        assert_eq!(*last_text.lock().unwrap(), "hello");
+        assert_eq!(last_seq.load(Ordering::Acquire), 9);
+
+        // Failed/Cancelled image writes must not poison `last_img_hash` or clear `last_text`.
+        assert!(!apply_image_write_outcome(
+            &last_text,
+            &last_img_hash,
+            &last_seq,
+            42,
+            &ClipWriteOutcome::Failed("err".into())
+        ));
+        assert_eq!(last_img_hash.load(Ordering::Acquire), 0);
+        assert_eq!(*last_text.lock().unwrap(), "hello");
+        assert!(!apply_image_write_outcome(
+            &last_text,
+            &last_img_hash,
+            &last_seq,
+            42,
+            &ClipWriteOutcome::Cancelled
+        ));
+        assert_eq!(last_img_hash.load(Ordering::Acquire), 0);
+        // Retrying the same image succeeds and commits hash + clears last_text.
+        assert!(apply_image_write_outcome(
+            &last_text,
+            &last_img_hash,
+            &last_seq,
+            42,
+            &ClipWriteOutcome::Written { seq: None }
+        ));
+        assert_eq!(last_img_hash.load(Ordering::Acquire), 42);
+        assert!(last_text.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn spawn_supervised_restarts_panicking_task_and_notifies() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3778,27 +4443,52 @@ mod tests {
     }
 
     #[test]
-    fn update_config_merge_keeps_disk_update_source_over_stale_memory() {
-        // Disk already holds the update window's new choice (Mirror) while
-        // both the settings page's `next` and the daemon memory still hold
-        // the stale GitHub value: the merged config to persist (and keep in
-        // memory) must retain Mirror.
+    fn update_config_merge_keeps_disk_fields_over_stale_memory() {
+        // Disk already holds the update window's new choice (Mirror), a
+        // higher send counter and a dismissed Star prompt, while both the
+        // settings page's `next` and the daemon memory still hold stale
+        // values: the merged config to persist (and keep in memory) must
+        // retain the disk values (`count = max(disk, mem)`,
+        // `dismissed = disk || mem`).
         let root = std::env::temp_dir().join(format!("mhc-upd-src-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let config_path = root.join("config.json");
-        std::fs::write(&config_path, br#"{"update_source":"mirror"}"#).unwrap();
-        let disk = read_disk_update_source_from(&config_path);
-        assert_eq!(disk, Some(UpdateSource::Mirror));
+        std::fs::write(
+            &config_path,
+            br#"{"update_source":"mirror","send_success_count":7,"star_prompt_dismissed":true}"#,
+        )
+        .unwrap();
+        let disk = read_disk_config_from(&config_path).unwrap();
+        assert_eq!(disk.update_source, UpdateSource::Mirror);
 
         let next = AppConfig {
             update_source: UpdateSource::GitHub,
+            send_success_count: 3,
+            star_prompt_dismissed: false,
             ..AppConfig::default()
         };
-        let merged = merge_update_source_from_disk(next, disk, UpdateSource::GitHub);
+        let merged = merge_disk_config_fields(next, Some(&disk), UpdateSource::GitHub);
         assert_eq!(merged.update_source, UpdateSource::Mirror);
+        assert_eq!(merged.send_success_count, 7);
+        assert!(merged.star_prompt_dismissed);
         // The value that would be written to disk carries the disk choice.
         let persisted = serde_json::to_string(&merged).unwrap();
         assert!(persisted.contains(r#""update_source":"mirror""#));
+
+        // Memory ahead of disk must not be rewound either.
+        let ahead = AppConfig {
+            send_success_count: 9,
+            star_prompt_dismissed: true,
+            ..AppConfig::default()
+        };
+        let disk_behind = AppConfig {
+            send_success_count: 2,
+            star_prompt_dismissed: false,
+            ..AppConfig::default()
+        };
+        let merged = merge_disk_config_fields(ahead, Some(&disk_behind), UpdateSource::GitHub);
+        assert_eq!(merged.send_success_count, 9);
+        assert!(merged.star_prompt_dismissed);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3812,18 +4502,126 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let corrupt_path = root.join("config.json");
         std::fs::write(&corrupt_path, b"{not json").unwrap();
-        assert_eq!(read_disk_update_source_from(&corrupt_path), None);
-        assert_eq!(
-            read_disk_update_source_from(&root.join("missing.json")),
-            None
-        );
+        assert!(read_disk_config_from(&corrupt_path).is_none());
+        assert!(read_disk_config_from(&root.join("missing.json")).is_none());
 
         let next = AppConfig {
             update_source: UpdateSource::GitHub,
+            send_success_count: 4,
             ..AppConfig::default()
         };
-        let merged = merge_update_source_from_disk(next, None, UpdateSource::Mirror);
+        let merged = merge_disk_config_fields(next, None, UpdateSource::Mirror);
         assert_eq!(merged.update_source, UpdateSource::Mirror);
+        assert_eq!(merged.send_success_count, 4);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn autostart_reconcile_writes_only_when_registration_differs() {
+        // Enabled: write when unregistered or pointing at another exe,
+        // skip when the current exe is already registered.
+        assert!(autostart_write_needed(true, None));
+        assert!(autostart_write_needed(true, Some(false)));
+        assert!(!autostart_write_needed(true, Some(true)));
+        // Disabled: remove any residual entry, skip when none exists.
+        assert!(autostart_write_needed(false, Some(true)));
+        assert!(autostart_write_needed(false, Some(false)));
+        assert!(!autostart_write_needed(false, None));
+    }
+
+    #[test]
+    fn legacy_clipboard_cleanup_removes_only_uuid_dirs() {
+        let root = std::env::temp_dir().join(format!("mhc-cb-legacy-{}", uuid::Uuid::new_v4()));
+        let legacy = root.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(legacy.join("nested")).unwrap();
+        std::fs::write(legacy.join("nested").join("clip.bin"), b"x").unwrap();
+        for kept in [
+            mi_core::clipboard::INBOUND_CACHE_SUBDIR,
+            mi_core::clipboard::OUTBOUND_IMAGE_CACHE_SUBDIR,
+            "inbound",
+            "outbound",
+            "not-a-uuid",
+        ] {
+            std::fs::create_dir_all(root.join(kept)).unwrap();
+        }
+        // A regular file with a UUID name is not a legacy directory.
+        let uuid_file = root.join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&uuid_file, b"x").unwrap();
+
+        remove_legacy_clipboard_cache_dirs(&root);
+
+        assert!(!legacy.exists());
+        assert!(uuid_file.exists());
+        for kept in [
+            mi_core::clipboard::INBOUND_CACHE_SUBDIR,
+            mi_core::clipboard::OUTBOUND_IMAGE_CACHE_SUBDIR,
+            "inbound",
+            "outbound",
+            "not-a-uuid",
+        ] {
+            assert!(root.join(kept).exists(), "{kept} must be kept");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_clipboard_cleanup_skips_symlinked_uuid_dir() {
+        let root = std::env::temp_dir().join(format!("mhc-cb-legacy-{}", uuid::Uuid::new_v4()));
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.bin"), b"x").unwrap();
+        let link = root.join(uuid::Uuid::new_v4().to_string());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        remove_legacy_clipboard_cache_dirs(&root);
+
+        assert!(target.join("keep.bin").exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn declined_offer_message_distinguishes_no_popup_platforms() {
+        let msg = incoming_offer_declined_message("Phone");
+        assert!(msg.contains("Phone"));
+        if cfg!(target_os = "windows") {
+            assert!(msg.contains("已拒绝"));
+        } else {
+            assert!(msg.contains("安全默认拒收"));
+            assert!(msg.contains("自动接收来文件"));
+            if cfg!(target_os = "linux") {
+                assert!(msg.contains("Linux"));
+            }
+        }
+    }
+
+    #[test]
+    fn high_speed_hint_only_for_association_timeout_off_hotspot() {
+        let err = "SDK media association timed out";
+        let hinted = append_high_speed_transfer_hint(err, false, false);
+        assert!(hinted.contains("高速传输（Wi-Fi 直连）"));
+        // Already on, peer is the hotspot gateway, unrelated error, or
+        // already annotated: no hint appended.
+        assert_eq!(append_high_speed_transfer_hint(err, true, false), err);
+        assert_eq!(append_high_speed_transfer_hint(err, false, true), err);
+        assert_eq!(
+            append_high_speed_transfer_hint("connection closed", false, false),
+            "connection closed"
+        );
+        assert_eq!(
+            append_high_speed_transfer_hint(&hinted, false, false),
+            hinted
+        );
+        let udp_hint = append_inbound_timeout_hint(err, false, false);
+        assert!(udp_hint.contains("高速传输"));
+        assert!(udp_hint.contains("入站 UDP"));
+        assert_eq!(
+            append_inbound_timeout_hint(&udp_hint, false, false),
+            udp_hint
+        );
+        let tcp_hint = append_inbound_timeout_hint(MIEXPRESS_TCP_CONNECT_TIMEOUT, false, false);
+        assert!(tcp_hint.contains("入站 TCP"));
+        assert!(tcp_hint.contains("AP 隔离"));
     }
 }

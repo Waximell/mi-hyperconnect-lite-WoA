@@ -320,46 +320,10 @@ fn redirect_policy() -> redirect::Policy {
     })
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn parse_windows_proxy_server(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let candidate = if trimmed.contains(';') || trimmed.contains('=') {
-        trimmed
-            .split(';')
-            .find_map(|entry| {
-                let (k, v) = entry.trim().split_once('=')?;
-                k.trim().eq_ignore_ascii_case("https").then_some(v.trim())
-            })
-            .or_else(|| {
-                trimmed.split(';').find_map(|entry| {
-                    let (k, v) = entry.trim().split_once('=')?;
-                    k.trim().eq_ignore_ascii_case("http").then_some(v.trim())
-                })
-            })?
-    } else {
-        trimmed
-    };
-    if candidate.is_empty() {
-        return None;
-    }
-    if let Some((scheme, _rest)) = candidate.split_once("://") {
-        // reqwest is built without the `socks` feature, so only http/https
-        // proxy URLs are usable; anything else (socks5://, socks4://, ...)
-        // is ignored rather than handed to reqwest as an invalid proxy.
-        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            Some(candidate.to_owned())
-        } else {
-            None
-        }
-    } else {
-        Some(format!("http://{candidate}"))
-    }
-}
-
-#[cfg(target_os = "windows")]
+/// Updater-side proxy policy on top of the shared Windows registry probe
+/// ([`crate::common::windows_system_proxy`]): mirror downloads never use a
+/// system proxy, and explicit `*_PROXY` environment variables are left for
+/// reqwest to honour itself instead of being overridden here.
 fn detect_system_proxy(source: UpdateSource) -> Option<String> {
     if source == UpdateSource::Mirror {
         return None;
@@ -371,76 +335,7 @@ fn detect_system_proxy(source: UpdateSource) -> Option<String> {
     {
         return None;
     }
-
-    const HKEY_CURRENT_USER: isize = -2_147_483_647;
-    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
-    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn RegGetValueW(
-            hkey: isize,
-            lp_sub_key: *const u16,
-            lp_value: *const u16,
-            dw_flags: u32,
-            pdw_type: *mut u32,
-            pv_data: *mut u8,
-            pcb_data: *mut u32,
-        ) -> i32;
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let sub_key = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-    let enable_name = to_wide("ProxyEnable");
-    let mut enabled: u32 = 0;
-    let mut enable_size: u32 = std::mem::size_of::<u32>() as u32;
-    // SAFETY: Output buffer matches `enable_size` (4 bytes) and strings are NUL-terminated UTF-16.
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            sub_key.as_ptr(),
-            enable_name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut enabled as *mut u32).cast::<u8>(),
-            &mut enable_size,
-        )
-    };
-    if rc != 0 || enabled == 0 {
-        return None;
-    }
-
-    let server_name = to_wide("ProxyServer");
-    let mut buf = vec![0u16; 512];
-    let mut buf_bytes: u32 = (buf.len() * 2) as u32;
-    // SAFETY: Output buffer has `buf_bytes` writable bytes and strings are NUL-terminated UTF-16.
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            sub_key.as_ptr(),
-            server_name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr().cast::<u8>(),
-            &mut buf_bytes,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let len = (buf_bytes as usize / 2).min(buf.len());
-    let slice = &buf[..len];
-    let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    let raw = String::from_utf16_lossy(&slice[..nul]);
-    parse_windows_proxy_server(&raw)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn detect_system_proxy(_source: UpdateSource) -> Option<String> {
-    None
+    crate::common::windows_system_proxy()
 }
 
 /// Shared client defaults for every update request: HTTPS-only, redirect
@@ -844,6 +739,435 @@ where
     })
 }
 
+/// Extract a downloaded SHA-256-verified release archive and spawn a detached
+/// helper script that stops the running app (exact executable path only),
+/// backs the old executable up to `<exe>.bak`, replaces it, and relaunches
+/// the new version (Windows only). The backup and stage directory are deleted
+/// only after the new version is confirmed running; on any failure the script
+/// restores `.bak`, relaunches the old version, keeps the stage directory for
+/// manual recovery, shows a MessageBox, and logs every step to
+/// `%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\data\logs\updater-apply.log`.
+#[cfg(target_os = "windows")]
+pub fn launch_self_install(zip_path: &Path, expected_version: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let clean_ver = expected_version.trim().trim_start_matches('v');
+    ensure!(
+        !clean_ver.is_empty() && parse_semver(clean_ver).is_some(),
+        "无效的目标版本号：{expected_version}"
+    );
+    ensure!(
+        zip_path.is_file(),
+        "安装包文件不存在：{}",
+        zip_path.display()
+    );
+    let current_exe = std::env::current_exe().context("无法获取当前程序路径")?;
+
+    // Write-permission precheck on the install directory, while the old
+    // version is still running: if the directory is not writable (e.g. the
+    // exe lives under Program Files), fail here with a visible error instead
+    // of letting the detached script kill the app and then fail to replace
+    // it. The apply script repeats this probe before stopping anything.
+    let target_dir = current_exe
+        .parent()
+        .context("无法确定当前程序所在目录")?
+        .to_path_buf();
+    {
+        use std::io::Write as _;
+        let probe = target_dir.join(format!(
+            ".mi-hc-update-write-probe-{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let probe_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)?;
+            file.write_all(b"probe")
+        })();
+        let _ = std::fs::remove_file(&probe);
+        probe_result.with_context(|| {
+            format!(
+                "当前程序所在目录无写权限，无法自动更新：{}。\
+                 请将程序移到可写目录，或点击「打开文件夹」手动解压覆盖。",
+                target_dir.display()
+            )
+        })?;
+    }
+
+    // Apply-script log: %LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\data\logs\updater-apply.log
+    // (falling back to the resolved logs dir, then temp, if LOCALAPPDATA is unset).
+    let log_path = std::env::var_os("LOCALAPPDATA")
+        .filter(|local| !local.is_empty())
+        .map(|local| {
+            PathBuf::from(local)
+                .join("aurum807")
+                .join("mi-hyperconnect-lite")
+                .join("data")
+                .join("logs")
+                .join("updater-apply.log")
+        })
+        .or_else(|| {
+            crate::paths::try_logs_dir()
+                .ok()
+                .map(|dir| dir.join("updater-apply.log"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("mi-hyperconnect-updater-apply.log"));
+
+    let stage_dir =
+        std::env::temp_dir().join(format!("mi-hc-update-{}-{}", clean_ver, std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir).context("创建更新临时目录失败")?;
+
+    // Extract safely with ZipFile entry path validation (prevents zip-slip).
+    let ps_extract = r#"
+param([string]$Zip, [string]$Dest)
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$destFull = [System.IO.Path]::GetFullPath($Dest).TrimEnd('\') + '\'
+$archive = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+try {
+    foreach ($entry in $archive.Entries) {
+        if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+        $target = [System.IO.Path]::GetFullPath((Join-Path $destFull $entry.FullName))
+        if (-not $target.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Blocked unsafe archive entry: $($entry.FullName)"
+        }
+        $dir = Split-Path -Parent $target
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+    }
+} finally {
+    $archive.Dispose()
+}
+"#;
+    let extract_script = stage_dir.join("extract.ps1");
+    std::fs::write(&extract_script, ps_extract.as_bytes()).context("写入解压脚本失败")?;
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &extract_script.to_string_lossy(),
+            "-Zip",
+            &zip_path.to_string_lossy(),
+            "-Dest",
+            &stage_dir.to_string_lossy(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("调用 PowerShell 解压更新包失败")?;
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("解压更新包失败：{}", stderr.trim());
+    }
+
+    let new_exe = find_exe_recursive(&stage_dir, "mi-hyperconnect.exe")
+        .ok_or_else(|| anyhow::anyhow!("更新包内未找到 mi-hyperconnect.exe"))?;
+    let ver_out = std::process::Command::new(&new_exe)
+        .arg("--version")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("校验新版程序版本号失败")?;
+    let reported = String::from_utf8_lossy(&ver_out.stdout).trim().to_owned();
+    let expected_line = format!("mi-hyperconnect {clean_ver}");
+    if !ver_out.status.success() || (reported != expected_line && reported != clean_ver) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        anyhow::bail!("新版程序版本号校验不匹配（预期 {expected_line}，实际 {reported}）");
+    }
+
+    // Spawn detached replacer script outside stage_dir so it can clean up stage_dir after exit.
+    // Atomic rollback chain: exact-path process stop -> .bak backup -> replace
+    // -> verified start -> only then delete .bak and StageDir. Any failure
+    // restores .bak, relaunches the old version, keeps StageDir, logs to
+    // LogPath, and prompts with a MessageBox.
+    let ps_apply = r#"
+param([string]$NewExe, [string]$TargetExe, [string]$StageDir, [int]$CurrentPid, [string]$LogPath, [string]$ZipPath)
+$ErrorActionPreference = "Continue"
+$BakExe = "$TargetExe.bak"
+$TargetDir = Split-Path -Parent $TargetExe
+$script:BackedUp = $false
+
+function Write-ApplyLog([string]$Message) {
+    try {
+        $logDir = Split-Path -Parent $LogPath
+        if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
+            New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+        }
+        $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+        Add-Content -LiteralPath $LogPath -Value "[$stamp] $Message" -Encoding UTF8
+    } catch {
+    }
+}
+
+function Show-ApplyError([string]$Message) {
+    Write-ApplyLog "Showing error prompt: $Message"
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show($Message, "小米互联轻量版更新失败", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    } catch {
+        Write-ApplyLog "MessageBox failed: $($_.Exception.Message)"
+    }
+}
+
+function Get-TargetProcesses {
+    @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -eq $TargetExe } catch { $false }
+    })
+}
+
+function Stop-TargetProcesses {
+    foreach ($proc in @(Get-TargetProcesses)) {
+        Write-ApplyLog "Stopping PID $($proc.Id) ($($proc.Path))"
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Wait-TargetProcessesGone([int]$Attempts) {
+    for ($i = 0; $i -lt $Attempts; $i++) {
+        if (@(Get-TargetProcesses).Count -eq 0) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return (@(Get-TargetProcesses).Count -eq 0)
+}
+
+function Invoke-Rollback([string]$Reason) {
+    Write-ApplyLog "Update failed, rolling back: $Reason"
+    Stop-TargetProcesses
+    [void](Wait-TargetProcessesGone 20)
+    $restored = $false
+    if ($script:BackedUp -and (Test-Path -LiteralPath $BakExe)) {
+        for ($i = 0; $i -lt 25 -and -not $restored; $i++) {
+            try {
+                if (Test-Path -LiteralPath $TargetExe) {
+                    Remove-Item -LiteralPath $TargetExe -Force -ErrorAction Stop
+                }
+                Move-Item -LiteralPath $BakExe -Destination $TargetExe -ErrorAction Stop
+                $restored = $true
+            } catch {
+                Write-ApplyLog "Rollback restore attempt $($i + 1) failed: $($_.Exception.Message)"
+                Start-Sleep -Milliseconds 500
+            }
+        }
+    } elseif (Test-Path -LiteralPath $TargetExe) {
+        # Backup was never taken, so the old exe is still in place.
+        $restored = $true
+    }
+    if ($restored -and (Test-Path -LiteralPath $TargetExe)) {
+        try {
+            Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir -ErrorAction Stop
+            Write-ApplyLog "Relaunched previous version."
+        } catch {
+            Write-ApplyLog "Failed to relaunch previous version: $($_.Exception.Message)"
+        }
+    } else {
+        Write-ApplyLog "Rollback could not restore $TargetExe (backup kept at $BakExe)."
+    }
+    Show-ApplyError ("更新失败，已尝试恢复旧版本。`n`n原因：" + $Reason + "`n`n暂存目录已保留，可手动用其中的 mi-hyperconnect.exe 覆盖当前程序：`n" + $StageDir + "`n`n安装包：`n" + $ZipPath + "`n`n备份文件：`n" + $BakExe + "`n`n日志：`n" + $LogPath)
+}
+
+function Remove-SelfScript {
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+}
+
+Write-ApplyLog "Self-install started: target=$TargetExe new=$NewExe stage=$StageDir currentPid=$CurrentPid zip=$ZipPath"
+
+# Write-permission / presence precheck before stopping anything: on failure
+# the old version keeps running untouched and StageDir is retained.
+$precheckError = $null
+if (-not (Test-Path -LiteralPath $NewExe)) {
+    $precheckError = "暂存目录中找不到新版程序：" + $NewExe
+} elseif (-not (Test-Path -LiteralPath $TargetExe)) {
+    $precheckError = "找不到当前程序：" + $TargetExe
+} else {
+    $probe = Join-Path $TargetDir (".mi-hc-update-write-probe-" + $PID + ".tmp")
+    try {
+        [System.IO.File]::WriteAllText($probe, "probe")
+        Remove-Item -LiteralPath $probe -Force -ErrorAction Stop
+    } catch {
+        $precheckError = "当前程序所在目录无写权限，无法自动更新：" + $TargetDir + "（" + $_.Exception.Message + "）。请将程序移到可写目录，或手动解压覆盖。"
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+    }
+}
+if ($precheckError) {
+    Write-ApplyLog "Precheck failed before stopping the app: $precheckError"
+    Show-ApplyError ("更新失败，当前版本未受影响。`n`n" + $precheckError + "`n`n暂存目录已保留，可手动用其中的 mi-hyperconnect.exe 覆盖当前程序：`n" + $StageDir + "`n`n安装包：`n" + $ZipPath + "`n`n日志：`n" + $LogPath)
+    Remove-SelfScript
+    return
+}
+
+try {
+    Start-Sleep -Milliseconds 600
+    # Exact-path filter only: never kill a same-named exe from another folder.
+    Stop-TargetProcesses
+    if (-not (Wait-TargetProcessesGone 20)) {
+        throw ("旧版本进程未能在时限内退出（目标路径：" + $TargetExe + "）。")
+    }
+    $caller = Get-Process -Id $CurrentPid -ErrorAction SilentlyContinue
+    if ($caller) {
+        Write-ApplyLog "Caller PID $CurrentPid still running with path $($caller.Path); not stopping it because its path does not match the target."
+    }
+
+    # Backup first, then replace; retry through transient file locks (AV etc.).
+    $replaced = $false
+    $lastError = ""
+    for ($i = 0; $i -lt 25 -and -not $replaced; $i++) {
+        try {
+            if (-not $script:BackedUp) {
+                if (Test-Path -LiteralPath $BakExe) {
+                    Remove-Item -LiteralPath $BakExe -Force -ErrorAction Stop
+                }
+                Move-Item -LiteralPath $TargetExe -Destination $BakExe -ErrorAction Stop
+                $script:BackedUp = $true
+                Write-ApplyLog "Backed up previous exe to $BakExe"
+            }
+            Copy-Item -LiteralPath $NewExe -Destination $TargetExe -Force -ErrorAction Stop
+            $newSize = (Get-Item -LiteralPath $NewExe).Length
+            $targetSize = (Get-Item -LiteralPath $TargetExe).Length
+            if ($targetSize -ne $newSize) {
+                throw "替换后文件大小不匹配（新版 $newSize 字节，目标 $targetSize 字节）。"
+            }
+            $replaced = $true
+        } catch {
+            $lastError = $_.Exception.Message
+            Write-ApplyLog "Replace attempt $($i + 1) failed: $lastError"
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if (-not $replaced) {
+        throw ("无法替换程序文件：" + $lastError)
+    }
+    Write-ApplyLog "Replaced $TargetExe with the new version."
+
+    # The backup and stage dir are deleted only after the new version is
+    # confirmed running (a launcher that hands off to a same-path child
+    # process also counts as started).
+    $started = $false
+    $startError = ""
+    try {
+        $proc = Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir -PassThru -ErrorAction Stop
+        Write-ApplyLog "Started new version (PID $($proc.Id)); verifying it stays up."
+        Start-Sleep -Milliseconds 2000
+        try { $proc.Refresh() } catch { }
+        if (-not $proc.HasExited) {
+            $started = $true
+        } elseif (@(Get-TargetProcesses).Count -gt 0) {
+            $started = $true
+            Write-ApplyLog "Launcher exited but a target-path process is running; treating the new version as started."
+        } else {
+            $startError = "新版程序启动后立即退出（退出代码 " + $proc.ExitCode + "）。"
+        }
+    } catch {
+        $startError = $_.Exception.Message
+    }
+    if (-not $started) {
+        throw ("新版程序未能成功启动：" + $startError)
+    }
+
+    Write-ApplyLog "New version is running; cleaning up backup and stage dir."
+    for ($i = 0; $i -lt 5 -and (Test-Path -LiteralPath $BakExe); $i++) {
+        Remove-Item -LiteralPath $BakExe -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $BakExe) { Start-Sleep -Milliseconds 500 }
+    }
+    if (Test-Path -LiteralPath $BakExe) {
+        Write-ApplyLog "Could not delete backup $BakExe; leaving it in place."
+    }
+    for ($i = 0; $i -lt 5 -and (Test-Path -LiteralPath $StageDir); $i++) {
+        Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $StageDir) { Start-Sleep -Milliseconds 500 }
+    }
+    if (Test-Path -LiteralPath $StageDir) {
+        Write-ApplyLog "Could not delete stage dir $StageDir; leaving it in place."
+    }
+    Write-ApplyLog "Self-install completed successfully."
+    Remove-SelfScript
+} catch {
+    Invoke-Rollback $_.Exception.Message
+    Remove-SelfScript
+}
+"#;
+    let apply_script = std::env::temp_dir().join(format!(
+        "mi-hc-apply-{}-{}.ps1",
+        clean_ver,
+        std::process::id()
+    ));
+    // UTF-8 BOM so Windows PowerShell 5.1 decodes the Chinese MessageBox
+    // text as UTF-8 instead of the system ANSI code page.
+    let mut apply_bytes = Vec::with_capacity(ps_apply.len() + 3);
+    apply_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    apply_bytes.extend_from_slice(ps_apply.as_bytes());
+    std::fs::write(&apply_script, apply_bytes).with_context(|| {
+        format!(
+            "写入安装脚本失败（暂存目录已保留：{}）",
+            stage_dir.display()
+        )
+    })?;
+    let current_pid = std::process::id().to_string();
+    std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &apply_script.to_string_lossy(),
+            "-NewExe",
+            &new_exe.to_string_lossy(),
+            "-TargetExe",
+            &current_exe.to_string_lossy(),
+            "-StageDir",
+            &stage_dir.to_string_lossy(),
+            "-CurrentPid",
+            &current_pid,
+            "-LogPath",
+            &log_path.to_string_lossy(),
+            "-ZipPath",
+            &zip_path.to_string_lossy(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "启动自动安装脚本失败（暂存目录已保留：{}）",
+                stage_dir.display()
+            )
+        })?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn find_exe_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        {
+            return Some(p);
+        }
+        if p.is_dir()
+            && let Some(found) = find_exe_recursive(&p, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn launch_self_install(_zip_path: &Path, _expected_version: &str) -> Result<()> {
+    anyhow::bail!("Linux 暂不支持自动覆盖安装，请点击「打开文件夹」解压替换二进制。")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -956,24 +1280,6 @@ mod tests {
             Some(h2.to_ascii_lowercase())
         );
         assert_eq!(parse_sha256sums(&manifest, "missing.zip"), None);
-    }
-
-    #[test]
-    fn parse_windows_proxy_formats() {
-        assert_eq!(
-            parse_windows_proxy_server("127.0.0.1:7890"),
-            Some("http://127.0.0.1:7890".to_owned())
-        );
-        assert_eq!(
-            parse_windows_proxy_server("http=127.0.0.1:1080;https=127.0.0.1:7890"),
-            Some("http://127.0.0.1:7890".to_owned())
-        );
-        assert_eq!(parse_windows_proxy_server(""), None);
-        assert_eq!(parse_windows_proxy_server("socks5://127.0.0.1:1080"), None);
-        assert_eq!(
-            parse_windows_proxy_server("http://127.0.0.1:7890"),
-            Some("http://127.0.0.1:7890".to_owned())
-        );
     }
 
     #[test]

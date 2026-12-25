@@ -184,6 +184,7 @@ struct ChannelInner {
     local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
     commands: mpsc::Sender<MediaCommand>,
+    key_tx: tokio::sync::watch::Sender<Option<zeroize::Zeroizing<Vec<u8>>>>,
     stop_tx: tokio::sync::watch::Sender<bool>,
     control: mpsc::Sender<Command>,
     events: broadcast::Sender<ChannelEvent>,

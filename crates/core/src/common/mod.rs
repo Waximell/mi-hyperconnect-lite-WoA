@@ -1,7 +1,9 @@
 //! Infrastructure shared by every layer: errors, time, private file storage and pure-Rust AES-256-GCM.
 pub mod logging;
+pub mod system_proxy;
 pub use crate::paths;
 pub use anyhow::{Error, Result};
+pub use system_proxy::windows_system_proxy;
 
 use aes_gcm::{
     Aes256Gcm, Nonce,

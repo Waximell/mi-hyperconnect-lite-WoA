@@ -7,7 +7,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "2.4.2"
+version = "2.4.4"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -37,7 +37,7 @@ spki = { version = "0.8", features = ["pem", "std"] }
 pkcs8 = { version = "0.11", features = ["pem", "std"] }
 signature = "3"
 uuid = { version = "1", features = ["v4"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls-webpki-roots", "rustls-tls-native-roots", "socks"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 prost = "0.14"

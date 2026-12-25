@@ -354,7 +354,8 @@ impl PhysicalActor {
                     && let Some(request) = connection.quick_peer_port.take()
                 {
                     let (id, key) = sdk::decode_quick_peer_port(&request)?;
-                    self.respond_peer_port(connection, id, &key).await?;
+                    // Deferred quick_peer_port: authenticated (encrypted) origin.
+                    self.respond_peer_port(connection, id, &key, true).await?;
                 }
                 if let Some(upgrade) = self.upgrade.take() {
                     let _ = upgrade.reply.send(Ok(()));
@@ -785,7 +786,8 @@ impl PhysicalActor {
                             connection.service
                         );
                         let (id, key) = sdk::decode_quick_peer_port(&request)?;
-                        self.respond_peer_port(connection, id, &key).await?;
+                        // Deferred quick_peer_port: authenticated (encrypted) origin.
+                        self.respond_peer_port(connection, id, &key, true).await?;
                     }
                     return Ok(true);
                 }
@@ -846,7 +848,8 @@ impl PhysicalActor {
             && let Some(request) = connection.quick_peer_port.take()
         {
             let (id, key) = sdk::decode_quick_peer_port(&request)?;
-            self.respond_peer_port(connection, id, &key).await?;
+            // Deferred quick_peer_port: authenticated (encrypted) origin.
+            self.respond_peer_port(connection, id, &key, true).await?;
         } else if accepted_outgoing && connection.service != NETWORKING {
             // Some peers confirm a service channel with a logical Ack instead of a
             // separate ServiceResponse; start the SDK port exchange here as well so

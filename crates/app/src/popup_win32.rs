@@ -2514,9 +2514,18 @@ pub fn spawn_popup_thread() -> PopupSender {
                         peer_label, reply, ..
                     } => {
                         // Fail-closed when `auto_accept_incoming = false` and no interactive UI exists.
-                        tracing::warn!(
-                            "non-Windows interactive confirm popup unavailable; declining incoming offer from {peer_label} (enable auto_accept_incoming to accept automatically)"
-                        );
+                        // This is a safety-default decline, not a user
+                        // rejection; the daemon surfaces the same guidance
+                        // to the UI (see `incoming_offer_declined_message`).
+                        if cfg!(target_os = "linux") {
+                            tracing::warn!(
+                                "已拒收来自 {peer_label} 的文件传输：Linux 暂无确认弹窗，已按安全默认拒收；如需接收，请在设置中开启「自动接收来文件」后让对端重发。"
+                            );
+                        } else {
+                            tracing::warn!(
+                                "已拒收来自 {peer_label} 的文件传输：当前平台暂无确认弹窗，已按安全默认拒收；如需接收，请在设置中开启「自动接收来文件」后让对端重发。"
+                            );
+                        }
                         reply.reply(false);
                     }
                     PopupUpdate::Clipboard(payload) => {

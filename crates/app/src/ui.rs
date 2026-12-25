@@ -60,7 +60,9 @@ const UPDATE_UP_TO_DATE_DURATION: std::time::Duration = std::time::Duration::fro
 const UPDATE_ERROR_BANNER_DURATION: std::time::Duration = std::time::Duration::from_secs(4);
 const MAX_SEND_ITEMS_INLINE: usize = 1;
 pub const UPDATE_WIN_W: f32 = 460.0;
-pub const UPDATE_WIN_H: f32 = 476.0;
+pub const UPDATE_WIN_H: f32 = 524.0;
+const GITHUB_REPO_URL: &str = "https://github.com/Aurum807/mi-hyperconnect-lite";
+const STAR_PROMPT_THRESHOLD: u32 = 5;
 const MAX_UPDATE_PAYLOAD_BYTES: u64 = 256 * 1024;
 
 enum UpdateDownloadMsg {
@@ -125,14 +127,40 @@ impl Screen {
     }
 }
 
-/// Cap a desired window height (egui logical points) to the primary work
-/// area so the window never overflows the screen at high DPI scaling
-/// (e.g. 1080p @ 150%). Non-Windows / unknown work area: desired unchanged.
-pub fn clamped_window_height(desired: f32) -> f32 {
-    let max_h = win32_window::primary_work_area_logical_size()
-        .map(|[_, h]| (h - 24.0).max(460.0))
-        .unwrap_or(desired);
-    desired.min(max_h)
+/// Returns true when the window should use OS-native decorations instead of
+/// the borderless custom chrome (either via persisted config or the
+/// `MI_HC_NATIVE_TITLEBAR=1` override for Win10 DPI troubleshooting).
+pub fn should_use_native_titlebar(config: &AppConfig) -> bool {
+    config.native_titlebar
+        || std::env::var("MI_HC_NATIVE_TITLEBAR")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Pure helper capping a desired `[width, height]` (egui logical points) to
+/// `work_area` so the window never overflows the current monitor at high DPI
+/// scaling (e.g. 1080p @ 150%/200%, 768p @ 125%).
+fn clamped_window_size_for_work_area(desired: [f32; 2], work_area: Option<[f32; 2]>) -> [f32; 2] {
+    let Some([work_w, work_h]) = work_area else {
+        return desired;
+    };
+    let max_w = if work_w >= 384.0 {
+        (work_w - 24.0).max(360.0)
+    } else {
+        work_w.max(300.0)
+    };
+    let max_h = if work_h >= 484.0 {
+        (work_h - 24.0).max(460.0)
+    } else {
+        (work_h - 16.0).max(320.0)
+    };
+    [desired[0].min(max_w), desired[1].min(max_h)]
+}
+
+/// Cap a desired `[width, height]` (egui logical points) to the primary work
+/// area before a window handle exists.
+pub fn clamped_window_size(desired: [f32; 2]) -> [f32; 2] {
+    clamped_window_size_for_work_area(desired, win32_window::primary_work_area_logical_size())
 }
 
 pub struct MiApp {
@@ -151,6 +179,10 @@ pub struct MiApp {
     send_mode: SendUiMode,
     send_awaiting_result: bool,
     send_awaiting_since: Option<std::time::Instant>,
+    /// Snapshot of the queue taken when the in-flight send was dispatched.
+    /// The success terminal state removes only these entries, so files
+    /// appended while sending are never swallowed (FIX_PLAN 2.2).
+    sending_files: Vec<PathBuf>,
     send_result_overlay: Option<(bool, String, std::time::Instant)>,
     transfer: Option<TransferSnapshot>,
     logs: VecDeque<String>,
@@ -160,12 +192,23 @@ pub struct MiApp {
     tray: Option<AppTray>,
     tray_state_mode: TrayOpenMode,
     allow_quit: bool,
+    daemon_close_requested: bool,
+    native_titlebar: bool,
+    last_window_w: f32,
     last_window_h: f32,
+    last_pixels_per_point: f32,
     last_outer_pos: Option<[f32; 2]>,
     pos_dirty_at: Option<std::time::Instant>,
     show_devices_modal: bool,
     show_logs_modal: bool,
     show_diagnostics_modal: bool,
+    show_star_prompt: bool,
+    /// Set when the Star prompt is closed via its × button: do not pop it
+    /// again this session (FIX_PLAN 3.2). In-memory only, not persisted.
+    star_prompt_snoozed_this_session: bool,
+    /// Last emitted UI-size diagnostic signature, for de-duplication so
+    /// identical frames do not spam the log (FIX_PLAN 2.6-5).
+    last_ui_size_diag: Option<String>,
     diag_report: Option<DiagnosticReport>,
     diag_rx: Option<std::sync::mpsc::Receiver<DiagnosticReport>>,
     diag_deadline: Option<std::time::Instant>,
@@ -321,10 +364,15 @@ impl MiApp {
         };
 
         let tray_state_mode = config.tray_open_mode;
-        let initial_h = clamped_window_height(match initial_screen {
-            Screen::SendFiles => send_mode.window_height(),
-            other => other.window_height(),
-        });
+        let native_titlebar = should_use_native_titlebar(&config);
+        let [initial_w, initial_h] = clamped_window_size([
+            WIN_W,
+            match initial_screen {
+                Screen::SendFiles => send_mode.window_height(),
+                other => other.window_height(),
+            },
+        ]);
+        let initial_ppp = cc.egui_ctx.pixels_per_point();
         let mut app = Self {
             screen: initial_screen,
             config,
@@ -341,6 +389,7 @@ impl MiApp {
             send_mode,
             send_awaiting_result: false,
             send_awaiting_since: None,
+            sending_files: Vec::new(),
             send_result_overlay: None,
             transfer: None,
             logs: VecDeque::from([format!(
@@ -357,12 +406,19 @@ impl MiApp {
             tray,
             tray_state_mode,
             allow_quit: false,
+            daemon_close_requested: false,
+            native_titlebar,
+            last_window_w: initial_w,
             last_window_h: initial_h,
+            last_pixels_per_point: initial_ppp,
             last_outer_pos: None,
             pos_dirty_at: None,
             show_devices_modal: false,
             show_logs_modal: false,
             show_diagnostics_modal: preview_step == Some(4),
+            show_star_prompt: preview_step == Some(8),
+            star_prompt_snoozed_this_session: false,
+            last_ui_size_diag: None,
             diag_report: (preview_step == Some(4)).then(diagnostics::demo_report),
             diag_rx: None,
             diag_deadline: None,
@@ -390,28 +446,58 @@ impl MiApp {
         app
     }
 
+    fn desired_window_height(&self) -> f32 {
+        match self.screen {
+            Screen::SendFiles => self.send_mode.window_height(),
+            other => other.window_height(),
+        }
+    }
+
+    fn apply_clamped_window_size(
+        &mut self,
+        ctx: &egui::Context,
+        desired: [f32; 2],
+        work_area: Option<[f32; 2]>,
+    ) {
+        let [w, h] = clamped_window_size_for_work_area(desired, work_area);
+        if (self.last_window_w - w).abs() > 1.0 || (self.last_window_h - h).abs() > 1.0 {
+            self.last_window_w = w;
+            self.last_window_h = h;
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, h)));
+        }
+    }
+
+    fn sync_dpi_window_size(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let ppp = ctx.pixels_per_point();
+        if (ppp - self.last_pixels_per_point).abs() <= 0.01 {
+            return;
+        }
+        self.last_pixels_per_point = ppp;
+        let work_area = win32_window::window_work_area_logical_size(frame);
+        let desired = [WIN_W, self.desired_window_height()];
+        self.apply_clamped_window_size(ctx, desired, work_area);
+    }
+
     fn navigate(&mut self, ctx: &egui::Context, next: Screen, hub_mode: bool) {
         self.screen = next;
         self.feature_hub_mode = hub_mode;
         self.show_devices_modal = false;
         self.show_logs_modal = false;
         self.show_diagnostics_modal = false;
-        let h = clamped_window_height(match next {
-            Screen::SendFiles => self.send_mode.window_height(),
-            other => other.window_height(),
-        });
-        if (self.last_window_h - h).abs() > 1.0 {
-            self.last_window_h = h;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(WIN_W, h)));
-        }
+        let desired = [WIN_W, self.desired_window_height()];
+        self.apply_clamped_window_size(
+            ctx,
+            desired,
+            win32_window::primary_work_area_logical_size(),
+        );
     }
 
     fn sync_window_height(&mut self, ctx: &egui::Context, h: f32) {
-        let h = clamped_window_height(h);
-        if (self.last_window_h - h).abs() > 1.0 {
-            self.last_window_h = h;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(WIN_W, h)));
-        }
+        self.apply_clamped_window_size(
+            ctx,
+            [WIN_W, h],
+            win32_window::primary_work_area_logical_size(),
+        );
     }
 
     fn record_window_pos(&mut self, ctx: &egui::Context) {
@@ -634,6 +720,10 @@ impl MiApp {
                 DaemonEvent::DevicesUpdated(list) => self.devices = list,
                 DaemonEvent::ConnectedPeersUpdated(keys) => self.connected_peers = keys,
                 DaemonEvent::AppendSendFiles(paths) => {
+                    // External appends (e.g. Explorer right-click) are kept
+                    // even while a send is in flight: the success terminal
+                    // state only removes the `sending_files` snapshot, so
+                    // these additions cannot be swallowed (FIX_PLAN 2.2).
                     if self.screen == Screen::SendFiles {
                         for p in paths {
                             if !self.send_queue.contains(&p) {
@@ -656,9 +746,23 @@ impl MiApp {
                             &mut self.send_awaiting_result,
                             &mut self.send_awaiting_since,
                             &mut self.send_queue,
+                            &mut self.sending_files,
                             &mut self.send_result_overlay,
                             now,
                         ) {
+                            if !tr.failed
+                                && !self.preview_mode
+                                && let Ok((count, dismissed)) = AppConfig::record_send_success()
+                            {
+                                self.config.send_success_count = count;
+                                self.config.star_prompt_dismissed = dismissed;
+                                if count >= STAR_PROMPT_THRESHOLD
+                                    && !dismissed
+                                    && !self.star_prompt_snoozed_this_session
+                                {
+                                    self.show_star_prompt = true;
+                                }
+                            }
                             ctx.request_repaint_after(std::time::Duration::from_millis(80));
                         }
                     }
@@ -673,15 +777,24 @@ impl MiApp {
                 }
             }
         }
-        if daemon_disconnected
-            && handle_send_channel_disconnected(
+        if daemon_disconnected {
+            if self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc)
+                && !self.preview_mode
+                && !self.daemon_close_requested
+            {
+                tracing::info!("daemon IPC disconnected; closing idle GUI window");
+                self.daemon_close_requested = true;
+                self.allow_quit = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            if handle_send_channel_disconnected(
                 &mut self.send_awaiting_result,
                 &mut self.send_awaiting_since,
                 &mut self.send_result_overlay,
                 std::time::Instant::now(),
-            )
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            ) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
         }
         if let Some(path) = pending_avatar
             && self.avatar_loaded_path.as_ref() != Some(&path)
@@ -756,14 +869,23 @@ impl MiApp {
         width: f32,
     ) {
         let _ = frame;
-        let subtitle = match self.screen {
-            Screen::Login => format!("v{} · 轻量后台版", env!("CARGO_PKG_VERSION")),
-            Screen::Settings if self.feature_hub_mode => {
-                format!("v{} · 功能与设置", env!("CARGO_PKG_VERSION"))
+        let ver = {
+            let v = env!("CARGO_PKG_VERSION");
+            let sha = option_env!("MI_HC_BUILD_SHA").unwrap_or("unknown");
+            if sha.is_empty() || sha == "unknown" {
+                format!("v{v}")
+            } else {
+                format!("v{v} ({sha})")
             }
-            Screen::Settings => format!("v{} · 偏好设置", env!("CARGO_PKG_VERSION")),
-            Screen::Launch => format!("v{} · 启动运行", env!("CARGO_PKG_VERSION")),
-            Screen::SendFiles => format!("v{} · 发送文件", env!("CARGO_PKG_VERSION")),
+        };
+        let subtitle = match self.screen {
+            Screen::Login => format!("{ver} · 轻量后台版"),
+            Screen::Settings if self.feature_hub_mode => {
+                format!("{ver} · 功能与设置")
+            }
+            Screen::Settings => format!("{ver} · 偏好设置"),
+            Screen::Launch => format!("{ver} · 启动运行"),
+            Screen::SendFiles => format!("{ver} · 发送文件"),
         };
 
         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
@@ -773,19 +895,22 @@ impl MiApp {
             Pos2::new(row_rect.right() - 28.0, row_rect.top() + 2.0),
             Vec2::splat(28.0),
         );
-        // Entire top 56px strip (including outer margins) drags the window immediately on press!
-        let drag_zone = Rect::from_min_max(Pos2::ZERO, Pos2::new(WIN_W, 56.0));
-        let ptr_down_in_drag = ctx.input(|i| {
-            i.pointer.primary_pressed()
-                && i.pointer
-                    .press_origin()
-                    .is_some_and(|p| drag_zone.contains(p) && !close_rect.expand(4.0).contains(p))
-        });
-        if ptr_down_in_drag {
-            #[cfg(target_os = "windows")]
-            win32_window::begin_drag(frame);
-            #[cfg(not(target_os = "windows"))]
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        if !self.native_titlebar {
+            // Entire top 56px strip (including outer margins) drags the window immediately on press!
+            let drag_zone =
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(ctx.screen_rect().width(), 56.0));
+            let ptr_down_in_drag = ctx.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.press_origin().is_some_and(|p| {
+                        drag_zone.contains(p) && !close_rect.expand(4.0).contains(p)
+                    })
+            });
+            if ptr_down_in_drag {
+                #[cfg(target_os = "windows")]
+                win32_window::begin_drag(frame);
+                #[cfg(not(target_os = "windows"))]
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
         }
 
         // Title left
@@ -1452,6 +1577,13 @@ impl MiApp {
                     Stroke::new(1.0_f32, CARD_BORDER),
                     StrokeKind::Inside,
                 );
+                // FIX_PLAN 2.4 (plan A): on non-Windows there is no
+                // confirmation popup, so say plainly that turning this off
+                // rejects every incoming file.
+                #[cfg(target_os = "windows")]
+                let auto_accept_sub = "免确认弹窗，收到发送请求后直接接收";
+                #[cfg(not(target_os = "windows"))]
+                let auto_accept_sub = "Linux 暂不支持弹窗确认；关闭此项将拒收全部来文件";
                 let feat_rows: [(&str, &str, &mut bool, &str); 6] = [
                     (
                         "跨设备剪贴板同步",
@@ -1467,7 +1599,7 @@ impl MiApp {
                     ),
                     (
                         "自动接收来文件",
-                        "免确认弹窗，收到发送请求后直接接收",
+                        auto_accept_sub,
                         &mut self.config.auto_accept_incoming,
                         "tg_auto_acc",
                     ),
@@ -1507,9 +1639,9 @@ impl MiApp {
 
                 ui.add_space(6.0);
 
-                // Card 3: 3 System toggles + Tray icon open mode sliding switch
+                // Card 3: 4 System toggles + Tray icon open mode sliding switch
                 let (c3, _) =
-                    ui.allocate_exact_size(Vec2::new(width, row_h * 4.0 + 4.0), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(width, row_h * 5.0 + 4.0), Sense::hover());
                 ui.painter()
                     .rect_filled(c3, CornerRadius::same(16), CARD_BG);
                 ui.painter().rect_stroke(
@@ -1518,7 +1650,7 @@ impl MiApp {
                     Stroke::new(1.0_f32, CARD_BORDER),
                     StrokeKind::Inside,
                 );
-                let sys_rows: [(&str, &str, &mut bool, &str); 3] = [
+                let sys_rows: [(&str, &str, &mut bool, &str); 4] = [
                     (
                         "开机自动启动",
                         "登录系统后后台静默运行（默认开启）",
@@ -1537,6 +1669,12 @@ impl MiApp {
                         &mut self.config.show_shell_menu,
                         "tg_shell_menu",
                     ),
+                    (
+                        "系统原生标题栏（高 DPI 兼容）",
+                        "若 Win10 缩放下光标错位，开启后重开窗口生效",
+                        &mut self.config.native_titlebar,
+                        "tg_native_titlebar",
+                    ),
                 ];
                 for (i, (title, sub, val, id)) in sys_rows.into_iter().enumerate() {
                     let y = c3.top() + 2.0 + i as f32 * row_h;
@@ -1552,9 +1690,9 @@ impl MiApp {
                     }
                     dirty |= paint_toggle_row(ui, r, pad, title, sub, val, id);
                 }
-                // Row 4: Tray open mode sliding segmented control (双击 / 右键)
+                // Row 5: Tray open mode sliding segmented control (双击 / 右键)
                 let mode_row = Rect::from_min_size(
-                    Pos2::new(c3.left(), c3.top() + 2.0 + 3.0 * row_h),
+                    Pos2::new(c3.left(), c3.top() + 2.0 + 4.0 * row_h),
                     Vec2::new(width, row_h),
                 );
                 ui.painter().line_segment(
@@ -1805,36 +1943,28 @@ impl MiApp {
                 let circle_color = if success { BLUE } else { RED };
                 ui.painter().circle_filled(center, r, circle_color);
                 let st = Stroke::new(5.5_f32, Color32::WHITE);
+                let cap_r = st.width * 0.5;
                 if success {
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(center.x - 18.0, center.y + 1.0),
-                            Pos2::new(center.x - 5.0, center.y + 14.0),
-                        ],
-                        st,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(center.x - 5.0, center.y + 14.0),
-                            Pos2::new(center.x + 20.0, center.y - 13.0),
-                        ],
-                        st,
-                    );
+                    // Use round end caps and a circular elbow join so egui's
+                    // flat-capped line segments never show a crack at the bend.
+                    let p0 = Pos2::new(center.x - 17.5, center.y + 1.5);
+                    let p1 = Pos2::new(center.x - 4.5, center.y + 14.5);
+                    let p2 = Pos2::new(center.x + 19.5, center.y - 12.5);
+                    ui.painter().line_segment([p0, p1], st);
+                    ui.painter().line_segment([p1, p2], st);
+                    ui.painter().circle_filled(p0, cap_r, Color32::WHITE);
+                    ui.painter().circle_filled(p1, cap_r, Color32::WHITE);
+                    ui.painter().circle_filled(p2, cap_r, Color32::WHITE);
                 } else {
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(center.x - 15.0, center.y - 15.0),
-                            Pos2::new(center.x + 15.0, center.y + 15.0),
-                        ],
-                        st,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(center.x + 15.0, center.y - 15.0),
-                            Pos2::new(center.x - 15.0, center.y + 15.0),
-                        ],
-                        st,
-                    );
+                    let p0 = Pos2::new(center.x - 15.0, center.y - 15.0);
+                    let p1 = Pos2::new(center.x + 15.0, center.y + 15.0);
+                    let p2 = Pos2::new(center.x + 15.0, center.y - 15.0);
+                    let p3 = Pos2::new(center.x - 15.0, center.y + 15.0);
+                    ui.painter().line_segment([p0, p1], st);
+                    ui.painter().line_segment([p2, p3], st);
+                    for p in [p0, p1, p2, p3, center] {
+                        ui.painter().circle_filled(p, cap_r, Color32::WHITE);
+                    }
                 }
                 ui.painter().text(
                     Pos2::new(center.x, center.y + r + 24.0),
@@ -1869,7 +1999,10 @@ impl MiApp {
 
         let is_ctx = self.send_mode == SendUiMode::ContextMenu;
         // Accept files/folders dragged directly from Explorer in InApp mode.
-        if !is_ctx {
+        // While a send is awaiting its result the queue is frozen for local
+        // edits (drag-drop / add / clear / remove); the hint text below and
+        // the button hover texts tell the user to wait (FIX_PLAN 2.2).
+        if !is_ctx && !self.send_awaiting_result {
             let dropped: Vec<PathBuf> = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -1883,7 +2016,8 @@ impl MiApp {
                 }
             }
         }
-        let hovering_drop = !is_ctx && ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let hovering_drop =
+            !is_ctx && !self.send_awaiting_result && ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let pad = 14.0_f32;
         let inner_w = width - pad * 2.0;
@@ -2085,9 +2219,19 @@ impl MiApp {
                     Align2::RIGHT_CENTER,
                     "清空",
                     FontId::proportional(12.0),
-                    if cr.hovered() { RED } else { TEXT_MUTED },
+                    if self.send_awaiting_result {
+                        // Greyed out while sending: clearing now would drop
+                        // the in-flight snapshot from the queue (2.2).
+                        Color32::from_rgb(203, 213, 225)
+                    } else if cr.hovered() {
+                        RED
+                    } else {
+                        TEXT_MUTED
+                    },
                 );
-                if cr.clicked() {
+                if self.send_awaiting_result {
+                    let _ = cr.on_hover_text("正在发送，完成后可继续添加或清空");
+                } else if cr.clicked() {
                     self.send_queue.clear();
                 }
             }
@@ -2159,9 +2303,17 @@ impl MiApp {
                                 Align2::CENTER_CENTER,
                                 "×",
                                 FontId::proportional(13.0),
-                                if xr.hovered() { RED } else { TEXT_MUTED },
+                                if self.send_awaiting_result {
+                                    Color32::from_rgb(203, 213, 225)
+                                } else if xr.hovered() {
+                                    RED
+                                } else {
+                                    TEXT_MUTED
+                                },
                             );
-                            if xr.clicked() {
+                            if self.send_awaiting_result {
+                                let _ = xr.on_hover_text("正在发送，完成后可继续添加或移除");
+                            } else if xr.clicked() {
                                 remove_idx = Some(idx);
                             }
                         }
@@ -2176,7 +2328,10 @@ impl MiApp {
                 Pos2::new(c1.left() + pad, c1.top() + 115.0),
                 Vec2::new(btn_w, 28.0),
             );
-            if paint_soft_button(ui, add_f_rect, "添加文件...", "btn_add_files").clicked()
+            let add_f_resp = paint_soft_button(ui, add_f_rect, "添加文件...", "btn_add_files");
+            if self.send_awaiting_result {
+                let _ = add_f_resp.on_hover_text("正在发送，完成后可继续添加");
+            } else if add_f_resp.clicked()
                 && let Some(files) = rfd::FileDialog::new().pick_files()
             {
                 for p in files {
@@ -2189,7 +2344,10 @@ impl MiApp {
                 Pos2::new(add_f_rect.right() + 8.0, c1.top() + 115.0),
                 Vec2::new(btn_w, 28.0),
             );
-            if paint_soft_button(ui, add_d_rect, "添加文件夹...", "btn_add_folder").clicked()
+            let add_d_resp = paint_soft_button(ui, add_d_rect, "添加文件夹...", "btn_add_folder");
+            if self.send_awaiting_result {
+                let _ = add_d_resp.on_hover_text("正在发送，完成后可继续添加");
+            } else if add_d_resp.clicked()
                 && let Some(dir) = rfd::FileDialog::new().pick_folder()
                 && !self.send_queue.contains(&dir)
             {
@@ -2365,12 +2523,21 @@ impl MiApp {
                             );
                             if resp.clicked() && can_send {
                                 if let Some(d) = &self.daemon {
+                                    // Snapshot exactly what this send carries;
+                                    // only these entries are removed on
+                                    // success (FIX_PLAN 2.2).
+                                    let sending_snapshot = self.send_queue.clone();
                                     let ok =
                                         d.tx.try_send(DaemonCommand::SendFiles(
                                             ep.clone(),
-                                            self.send_queue.clone(),
+                                            sending_snapshot.clone(),
                                         ))
                                         .is_ok();
+                                    if ok {
+                                        self.sending_files = sending_snapshot;
+                                    } else {
+                                        self.sending_files.clear();
+                                    }
                                     handle_send_dispatch_result(
                                         ok,
                                         &mut self.send_awaiting_result,
@@ -2391,7 +2558,9 @@ impl MiApp {
                                         std::time::Instant::now()
                                             + std::time::Duration::from_secs(2),
                                     ));
-                                    self.send_queue.clear();
+                                    let sending_snapshot = self.send_queue.clone();
+                                    remove_sent_files(&mut self.send_queue, &sending_snapshot);
+                                    self.sending_files.clear();
                                     ctx.request_repaint_after(std::time::Duration::from_millis(80));
                                 }
                             }
@@ -2466,16 +2635,25 @@ impl MiApp {
             Layout::top_down(Align::Center),
             |ui| {
                 ui.label(
-                    RichText::new("物理网卡直连已开启 · 点击设备图标发送")
-                        .size(10.5)
-                        .color(TEXT_MUTED),
+                    RichText::new(if self.send_awaiting_result {
+                        "正在发送，完成后可继续添加文件"
+                    } else {
+                        "物理网卡直连已开启 · 点击设备图标发送"
+                    })
+                    .size(10.5)
+                    .color(TEXT_MUTED),
                 );
             },
         );
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
-        if self.show_devices_modal || self.show_logs_modal || self.show_diagnostics_modal {
+        let star_modal_visible = self.show_star_prompt && self.send_result_overlay.is_none();
+        if self.show_devices_modal
+            || self.show_logs_modal
+            || self.show_diagnostics_modal
+            || star_modal_visible
+        {
             egui::Area::new(egui::Id::new("modal_scrim"))
                 .fixed_pos(Pos2::ZERO)
                 .order(egui::Order::Middle)
@@ -2829,6 +3007,93 @@ impl MiApp {
                 self.show_diagnostics_modal = false;
             }
         }
+        if star_modal_visible {
+            let mut open_repo = false;
+            let mut dismiss = false;
+            let mut snooze = false;
+            egui::Window::new("star_prompt_modal")
+                .title_bar(false)
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size(Vec2::new(340.0, 196.0))
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(
+                    Frame::new()
+                        .fill(WIN_BG)
+                        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let w = ui.available_width();
+                    // × in the top-right corner: closes without persisting
+                    // `star_prompt_dismissed`, but snoozes the prompt for
+                    // the rest of this session (FIX_PLAN 3.2).
+                    let close_rect = Rect::from_min_size(
+                        Pos2::new(ui.max_rect().right() - 24.0, ui.max_rect().top()),
+                        Vec2::splat(24.0),
+                    );
+                    let close_resp = ui
+                        .interact(close_rect, ui.id().with("star_prompt_close"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.painter().text(
+                        close_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "×",
+                        FontId::proportional(16.0),
+                        if close_resp.hovered() {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        },
+                    );
+                    if close_resp.clicked() {
+                        snooze = true;
+                    }
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("如果觉得好用，就点一个 Star")
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "您已成功发送 {} 次文件！\n开源不易，前往 GitHub 点亮 Star 是最大的鼓励。",
+                                self.config.send_success_count.max(STAR_PROMPT_THRESHOLD)
+                            ))
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.add_space(20.0);
+                    if primary_button(ui, "点 Star", w, 38.0).clicked() {
+                        open_repo = true;
+                        dismiss = true;
+                    }
+                    ui.add_space(10.0);
+                    if soft_button(ui, "知道了", Vec2::new(w, 36.0)).clicked() {
+                        dismiss = true;
+                    }
+                });
+            if open_repo {
+                let _ = open::that(GITHUB_REPO_URL);
+            }
+            if snooze {
+                self.show_star_prompt = false;
+                self.star_prompt_snoozed_this_session = true;
+            }
+            if dismiss {
+                self.show_star_prompt = false;
+                self.config.star_prompt_dismissed = true;
+                if !self.preview_mode {
+                    let _ = AppConfig::dismiss_star_prompt();
+                }
+            }
+        }
     }
 
     fn push_log(&mut self, line: String) {
@@ -3085,13 +3350,23 @@ pub struct UpdateWindowApp {
     info: ReleaseInfo,
     config: AppConfig,
     preview_mode: bool,
+    native_titlebar: bool,
     rounded_applied: bool,
+    last_window_w: f32,
+    last_window_h: f32,
+    last_pixels_per_point: f32,
     dl_rx: Option<std::sync::mpsc::Receiver<UpdateDownloadMsg>>,
     dl_cancel: Option<Arc<AtomicBool>>,
     dl_done_signal: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
     dl_progress: Option<DownloadProgress>,
     dl_result: Option<DownloadResult>,
     dl_error: Option<String>,
+    /// Background self-install thread result channel (FIX_PLAN 2.1-3):
+    /// `launch_self_install` extracts and version-checks synchronously, so
+    /// it runs off the UI thread while the window shows 正在准备安装….
+    install_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// Last emitted UI-size diagnostic signature (FIX_PLAN 2.6-5).
+    last_ui_size_diag: Option<String>,
 }
 
 impl UpdateWindowApp {
@@ -3102,22 +3377,31 @@ impl UpdateWindowApp {
         preview_mode: bool,
     ) -> Self {
         install_light_theme_and_fonts(&cc.egui_ctx);
+        let native_titlebar = should_use_native_titlebar(&config);
+        let [initial_w, initial_h] = clamped_window_size([UPDATE_WIN_W, UPDATE_WIN_H]);
+        let initial_ppp = cc.egui_ctx.pixels_per_point();
         Self {
             info,
             config,
             preview_mode,
+            native_titlebar,
             rounded_applied: false,
+            last_window_w: initial_w,
+            last_window_h: initial_h,
+            last_pixels_per_point: initial_ppp,
             dl_rx: None,
             dl_cancel: None,
             dl_done_signal: None,
             dl_progress: None,
             dl_result: None,
             dl_error: None,
+            install_rx: None,
+            last_ui_size_diag: None,
         }
     }
 
     fn start_download(&mut self, ctx: &egui::Context) {
-        if self.dl_rx.is_some() {
+        if self.dl_rx.is_some() || self.install_rx.is_some() {
             return;
         }
         if self.preview_mode {
@@ -3201,6 +3485,8 @@ impl UpdateWindowApp {
                 }
             }
         }
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        let mut auto_install_zip: Option<PathBuf> = None;
         for msg in msgs {
             match msg {
                 UpdateDownloadMsg::Progress(p) => {
@@ -3210,6 +3496,10 @@ impl UpdateWindowApp {
                     done = true;
                     match res {
                         Ok(res) => {
+                            #[cfg(target_os = "windows")]
+                            if !self.preview_mode {
+                                auto_install_zip = Some(res.path.clone());
+                            }
                             self.dl_result = Some(res);
                             self.dl_error = None;
                         }
@@ -3225,6 +3515,9 @@ impl UpdateWindowApp {
             self.dl_rx = None;
             self.dl_cancel = None;
             self.dl_done_signal = None;
+            if let Some(zip_path) = auto_install_zip {
+                self.start_install(ctx, zip_path);
+            }
         } else if disconnected {
             // Download thread exited without sending Done (e.g. panicked):
             // unstick the UI instead of leaving it in "downloading" forever.
@@ -3234,16 +3527,105 @@ impl UpdateWindowApp {
             self.dl_error = Some("下载线程意外中断，请重试".into());
         }
     }
+
+    /// Spawn `updater::launch_self_install` on a background thread so its
+    /// synchronous extract / `--version` check cannot freeze the UI
+    /// (FIX_PLAN 2.1-3). The result is polled in `poll_install` and folded
+    /// back into `dl_error`; `dl_result` is kept so the 打开文件夹 /
+    /// 浏览器打开 fallbacks stay available after a failure (J5).
+    fn start_install(&mut self, ctx: &egui::Context, zip_path: PathBuf) {
+        if self.install_rx.is_some() || self.dl_rx.is_some() {
+            return;
+        }
+        if self.preview_mode {
+            self.dl_error = Some("预览模式下不执行实际安装".into());
+            return;
+        }
+        self.dl_error = None;
+        let tag = self.info.tag.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx_wake = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("mi-update-install".into())
+            .spawn(move || {
+                let res =
+                    updater::launch_self_install(&zip_path, &tag).map_err(|err| format!("{err:#}"));
+                let _ = tx.send(res);
+                ctx_wake.request_repaint();
+            });
+        match spawned {
+            Ok(_) => self.install_rx = Some(rx),
+            Err(_) => {
+                self.dl_error = Some(
+                    "无法启动后台安装线程，请点击「打开文件夹」手动解压替换，或通过浏览器重新下载"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    fn poll_install(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.install_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => {
+                self.install_rx = None;
+                // Helper script is running; close like the old synchronous
+                // path did so it can replace the executable.
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Ok(Err(err)) => {
+                self.install_rx = None;
+                self.dl_error = Some(format!("自动安装失败：{err}"));
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // Keep the spinner / 正在准备安装… state animating.
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.install_rx = None;
+                self.dl_error =
+                    Some("安装线程意外中断，请重试，或点击「打开文件夹」手动解压替换".into());
+                ctx.request_repaint();
+            }
+        }
+    }
 }
 
 impl eframe::App for UpdateWindowApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.native_titlebar {
+            WIN_BG.to_normalized_gamma_f32()
+        } else {
+            egui::Rgba::TRANSPARENT.to_array()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if !self.rounded_applied {
+        if !self.rounded_applied && !self.native_titlebar {
             win32_window::apply_rounded_corners(frame);
             self.rounded_applied = true;
         }
+        let ppp = ctx.pixels_per_point();
+        if (ppp - self.last_pixels_per_point).abs() > 0.01 {
+            self.last_pixels_per_point = ppp;
+            let [w, h] = clamped_window_size_for_work_area(
+                [UPDATE_WIN_W, UPDATE_WIN_H],
+                win32_window::window_work_area_logical_size(frame),
+            );
+            if (self.last_window_w - w).abs() > 1.0 || (self.last_window_h - h).abs() > 1.0 {
+                self.last_window_w = w;
+                self.last_window_h = h;
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, h)));
+            }
+        }
         self.poll_download(ctx);
+        self.poll_install(ctx);
+        log_ui_size_diag(ctx, &mut self.last_ui_size_diag, "update");
         let downloading = self.dl_rx.is_some();
+        let installing = self.install_rx.is_some();
 
         let outer_frame = Frame::new()
             .fill(WIN_BG)
@@ -3262,18 +3644,21 @@ impl eframe::App for UpdateWindowApp {
                     Pos2::new(row_rect.right() - 28.0, row_rect.top() + 2.0),
                     Vec2::splat(28.0),
                 );
-                let drag_zone = Rect::from_min_max(Pos2::ZERO, Pos2::new(UPDATE_WIN_W, 56.0));
-                let ptr_down = ctx.input(|i| {
-                    i.pointer.primary_pressed()
-                        && i.pointer.press_origin().is_some_and(|p| {
-                            drag_zone.contains(p) && !close_rect.expand(4.0).contains(p)
-                        })
-                });
-                if ptr_down {
-                    #[cfg(target_os = "windows")]
-                    win32_window::begin_drag(frame);
-                    #[cfg(not(target_os = "windows"))]
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                if !self.native_titlebar {
+                    let drag_zone =
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(ctx.screen_rect().width(), 56.0));
+                    let ptr_down = ctx.input(|i| {
+                        i.pointer.primary_pressed()
+                            && i.pointer.press_origin().is_some_and(|p| {
+                                drag_zone.contains(p) && !close_rect.expand(4.0).contains(p)
+                            })
+                    });
+                    if ptr_down {
+                        #[cfg(target_os = "windows")]
+                        win32_window::begin_drag(frame);
+                        #[cfg(not(target_os = "windows"))]
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
                 }
                 ui.painter().text(
                     Pos2::new(row_rect.left(), row_rect.center().y),
@@ -3373,10 +3758,44 @@ impl eframe::App for UpdateWindowApp {
                 );
                 ui.add_space(6.0);
 
-                // Release notes scrollable box — fills exact remaining space with zero bottom gap
-                let has_status = downloading || self.dl_result.is_some() || self.dl_error.is_some();
-                let reserve_bottom = if has_status { 200.0 } else { 142.0 };
-                let notes_h = (ui.available_height() - reserve_bottom).max(110.0);
+                // Release notes scrollable box — reserves exact space for the
+                // cards, optional status banner, button row, and frame margins
+                // so the bottom gap always matches the 20px outer padding.
+                // Error and result render independently (J5), so reserve
+                // space for both when both are present; estimate wrapped
+                // line counts so a long error cannot push the buttons out.
+                // Card heights measured from the actual layout below:
+                // inner_margin 8+8, title ~18, body lines ~15-16 each,
+                // plus the 10px gap after each card. Chars-per-line is
+                // derived from the window width so long paths/errors wrap
+                // to the same line count the reserve assumes; under-
+                // reserving here is what pushed the button row flush
+                // against the bottom edge after a download finished.
+                let chars_per_line = ((w - 24.0) / 6.0).max(20.0);
+                let error_reserve = self.dl_error.as_ref().map_or(0.0, |err| {
+                    let lines = (err.chars().count() as f32 / chars_per_line)
+                        .ceil()
+                        .clamp(1.0, 6.0);
+                    16.0 + lines * 16.0 + 10.0
+                });
+                let result_reserve = self.dl_result.as_ref().map_or(0.0, |res| {
+                    let path_len = res.path.display().to_string().chars().count();
+                    let lines = (path_len as f32 / chars_per_line).ceil().clamp(1.0, 4.0);
+                    16.0 + 18.0 + lines * 15.0 + 10.0
+                });
+                let status_reserve = if downloading {
+                    44.0 + error_reserve + result_reserve
+                } else if installing {
+                    34.0 + error_reserve + result_reserve
+                } else {
+                    error_reserve + result_reserve
+                };
+                // 24 (notes Frame inner_margin v) + 12 (gap) + 52 (source slider)
+                // + 12 (gap) + status_reserve + 40 (button row). No extra
+                // slack: the outer frame's 20px inner_margin is the bottom
+                // padding, equal to the left/right/top padding.
+                let reserve_bottom = 24.0 + 12.0 + 52.0 + 12.0 + status_reserve + 40.0;
+                let notes_h = (ui.available_height() - reserve_bottom).max(48.0);
                 Frame::new()
                     .fill(CARD_BG)
                     .stroke(Stroke::new(1.0_f32, CARD_BORDER))
@@ -3446,7 +3865,36 @@ impl eframe::App for UpdateWindowApp {
                             .desired_height(8.0),
                     );
                     ui.add_space(10.0);
-                } else if let Some(ref res) = self.dl_result {
+                }
+                if installing {
+                    // FIX_PLAN 2.1-3: self-install prep runs in background.
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0).color(BLUE));
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("正在自动解压并启动新版…")
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.add_space(10.0);
+                }
+                // J5: the error card renders independently and first, so a
+                // failed install is never masked by the earlier download
+                // success card; both can be visible at once.
+                if let Some(ref err) = self.dl_error {
+                    Frame::new()
+                        .fill(Color32::from_rgb(254, 242, 242))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(254, 202, 202)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(err).size(11.0).color(RED));
+                        });
+                    ui.add_space(10.0);
+                }
+                if let Some(ref res) = self.dl_result {
                     Frame::new()
                         .fill(GREEN_BG)
                         .stroke(Stroke::new(1.0_f32, GREEN_BORDER))
@@ -3467,21 +3915,13 @@ impl eframe::App for UpdateWindowApp {
                             );
                         });
                     ui.add_space(10.0);
-                } else if let Some(ref err) = self.dl_error {
-                    Frame::new()
-                        .fill(Color32::from_rgb(254, 242, 242))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(254, 202, 202)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new(err).size(11.0).color(RED));
-                        });
-                    ui.add_space(10.0);
                 }
 
                 // Bottom action row — full-width balanced & centered with cards above
-                let mut open_file = None;
+                // Typed explicitly: on non-Windows nothing assigns it, and
+                // an untyped `None` fails type inference there (FIX_PLAN 1.1).
+                #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+                let mut install_now: Option<PathBuf> = None;
                 let mut open_dir = None;
                 let mut open_browser = false;
                 let mut start_dl = false;
@@ -3499,18 +3939,52 @@ impl eframe::App for UpdateWindowApp {
                         if soft_button(ui, "浏览器打开", Vec2::new(bw, btn_h)).clicked() {
                             open_browser = true;
                         }
-                    } else if let Some(ref res) = self.dl_result {
+                    } else if installing {
+                        // Install prep in background: no second install click,
+                        // but the folder / browser fallbacks stay available.
                         let bw = (w - 16.0) / 3.0;
-                        if primary_button(ui, "打开安装包", bw, btn_h).clicked() {
-                            open_file = Some(res.path.clone());
-                        }
+                        let _ = soft_button(ui, "正在准备安装…", Vec2::new(bw, btn_h));
                         ui.add_space(8.0);
-                        if soft_button(ui, "打开文件夹", Vec2::new(bw, btn_h)).clicked() {
+                        if soft_button(ui, "打开文件夹", Vec2::new(bw, btn_h)).clicked()
+                            && let Some(ref res) = self.dl_result
+                        {
                             open_dir = res.path.parent().map(PathBuf::from);
                         }
                         ui.add_space(8.0);
                         if soft_button(ui, "浏览器打开", Vec2::new(bw, btn_h)).clicked() {
                             open_browser = true;
+                        }
+                    } else if let Some(ref res) = self.dl_result {
+                        #[cfg(target_os = "windows")]
+                        {
+                            let bw = (w - 16.0) / 3.0;
+                            let install_label = if self.dl_error.is_some() {
+                                "重试安装重启"
+                            } else {
+                                "立即安装重启"
+                            };
+                            if primary_button(ui, install_label, bw, btn_h).clicked() {
+                                install_now = Some(res.path.clone());
+                            }
+                            ui.add_space(8.0);
+                            if soft_button(ui, "打开文件夹", Vec2::new(bw, btn_h)).clicked() {
+                                open_dir = res.path.parent().map(PathBuf::from);
+                            }
+                            ui.add_space(8.0);
+                            if soft_button(ui, "浏览器打开", Vec2::new(bw, btn_h)).clicked() {
+                                open_browser = true;
+                            }
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            let bw = (w - gap) * 0.5;
+                            if primary_button(ui, "打开文件夹", bw, btn_h).clicked() {
+                                open_dir = res.path.parent().map(PathBuf::from);
+                            }
+                            ui.add_space(gap);
+                            if soft_button(ui, "浏览器打开", Vec2::new(bw, btn_h)).clicked() {
+                                open_browser = true;
+                            }
                         }
                     } else if self.info.asset.is_some() {
                         let label = if self.dl_error.is_some() {
@@ -3539,8 +4013,10 @@ impl eframe::App for UpdateWindowApp {
                 if open_browser {
                     let _ = open::that(&self.info.html_url);
                 }
-                if let Some(p) = open_file {
-                    let _ = open::that(p);
+                if let Some(zip_path) = install_now {
+                    // Background thread + 正在准备安装… state (FIX_PLAN 2.1-3);
+                    // failures land in `dl_error` via `poll_install`.
+                    self.start_install(ctx, zip_path);
                 }
                 if let Some(dir) = open_dir {
                     let _ = open::that(dir);
@@ -3614,7 +4090,7 @@ fn render_release_notes(ui: &mut egui::Ui, body: &str) {
             .or_else(|| trimmed.strip_prefix("* "))
         {
             ui.label(
-                RichText::new(format!("• {}", bullet.replace("**", "")))
+                RichText::new(format!("• {}", bullet.replace("**", "").replace('`', "")))
                     .size(11.5)
                     .color(TEXT_SECONDARY),
             );
@@ -3736,11 +4212,21 @@ fn paint_update_source_slider(
 }
 
 impl eframe::App for MiApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.native_titlebar {
+            WIN_BG.to_normalized_gamma_f32()
+        } else {
+            egui::Rgba::TRANSPARENT.to_array()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if !self.rounded_applied {
+        if !self.rounded_applied && !self.native_titlebar {
             win32_window::apply_rounded_corners(frame);
             self.rounded_applied = true;
         }
+        self.sync_dpi_window_size(ctx, frame);
+        log_ui_size_diag(ctx, &mut self.last_ui_size_diag, "main");
         self.drain_events(ctx);
         if self.send_awaiting_result {
             let now = std::time::Instant::now();
@@ -3819,14 +4305,42 @@ impl eframe::App for MiApp {
             .show(ctx, |ui| {
                 // Exact manual vertical spacing across all pages so fixed window heights never clip!
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let width = WIN_W - 40.0;
+                // Derive from the actual panel width instead of assuming
+                // WIN_W, so DPI / window-size changes cannot clip or leave
+                // a dead margin (FIX_PLAN 2.6-2).
+                let width = ui.available_width().max(120.0);
                 self.render_header(ui, ctx, frame, width);
                 ui.add_space(10.0);
                 match self.screen {
-                    Screen::Login => self.render_login(ui, ctx, width),
                     Screen::Settings => self.render_settings(ui, ctx, width),
-                    Screen::Launch => self.render_launch(ui, ctx, width),
-                    Screen::SendFiles => self.render_send_files(ui, ctx, width),
+                    // Login / Launch / SendFiles get an outer vertical
+                    // scroll area so small logical-height screens (e.g.
+                    // 1080p@175%, 768p@125%) can reach the bottom buttons
+                    // instead of clipping them (FIX_PLAN 2.6-3). Settings
+                    // already scrolls its cards internally.
+                    Screen::Login | Screen::Launch | Screen::SendFiles => {
+                        let scroll_id = match self.screen {
+                            Screen::Login => "login_scroll",
+                            Screen::Launch => "launch_scroll",
+                            _ => "send_files_scroll",
+                        };
+                        egui::ScrollArea::vertical()
+                            .id_salt(scroll_id)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                // Re-derive inside the scroll area so a
+                                // visible scrollbar narrows the content
+                                // instead of clipping its right edge.
+                                let width = ui.available_width().max(120.0);
+                                match self.screen {
+                                    Screen::Login => self.render_login(ui, ctx, width),
+                                    Screen::Launch => self.render_launch(ui, ctx, width),
+                                    Screen::SendFiles => self.render_send_files(ui, ctx, width),
+                                    Screen::Settings => {}
+                                }
+                            });
+                    }
                 }
             });
 
@@ -4328,6 +4842,77 @@ fn draw_demo_qr(ui: &mut egui::Ui, size: f32) {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn is_supported_font_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let ext = ext.to_ascii_lowercase();
+            matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc")
+        })
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let Some((raw_path, raw_index)) = line.split_once('\t') else {
+            continue;
+        };
+        let path = raw_path.trim();
+        if path.is_empty() || !is_supported_font_path(path) {
+            continue;
+        }
+        let Ok(index) = raw_index.trim().parse::<u32>() else {
+            continue;
+        };
+        let key = (path.to_owned(), index);
+        if seen.insert(key.clone()) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
+    let Ok(output) = std::process::Command::new("fc-match")
+        .args(["-s", "-f", "%{file}\t%{index}\n", "sans-serif:lang=zh-cn"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_fc_match_output(&text)
+}
+
+fn try_load_cjk_font_bytes(bytes: Vec<u8>, index: u32) -> Option<FontData> {
+    use ab_glyph::{Font as _, GlyphId};
+    let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).ok()?;
+    let gid_zh = font.glyph_id('中');
+    let gid_she = font.glyph_id('设');
+    if gid_zh == GlyphId(0) || gid_she == GlyphId(0) {
+        return None;
+    }
+    // 校验字形确实能栅格化，避免选中空轮廓或仅位图字体
+    font.outline_glyph(gid_zh.with_scale(16.0))?;
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
+    Some(data)
+}
+
+fn try_load_cjk_font(path: &str, index: u32) -> Option<FontData> {
+    let bytes = std::fs::read(path).ok()?;
+    try_load_cjk_font_bytes(bytes, index)
+}
+
 fn install_light_theme_and_fonts(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();
     visuals.window_fill = WIN_BG;
@@ -4344,34 +4929,84 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
         s.animation_time = 0.08;
     });
 
-    let mut candidates = vec![
-        r"C:\Windows\Fonts\MiSans-Regular.otf".to_string(),
-        r"C:\Windows\Fonts\MiSans-Normal.otf".to_string(),
-        r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
-    ];
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(format!(
-            r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"
-        ));
-        candidates.push(format!(
-            r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"
-        ));
-    }
-    candidates.extend([
-        "/usr/share/fonts/opentype/misans/MiSans-Regular.otf".to_string(),
-        "/usr/share/fonts/truetype/misans/MiSans-Regular.ttf".to_string(),
-        r"C:\Windows\Fonts\msyh.ttc".to_string(),
-        r"C:\Windows\Fonts\simhei.ttf".to_string(),
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc".to_string(),
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".to_string(),
-    ]);
+    #[cfg(target_os = "windows")]
+    let candidates: Vec<(String, u32)> = {
+        let mut list = vec![
+            (r"C:\Windows\Fonts\MiSans-Regular.otf".to_string(), 0),
+            (r"C:\Windows\Fonts\MiSans-Normal.otf".to_string(), 0),
+            (r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(), 0),
+        ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            list.push((
+                format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"),
+                0,
+            ));
+            list.push((
+                format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"),
+                0,
+            ));
+        }
+        list.push((r"C:\Windows\Fonts\msyh.ttc".to_string(), 0));
+        list.push((r"C:\Windows\Fonts\simhei.ttf".to_string(), 0));
+        list
+    };
+    #[cfg(not(target_os = "windows"))]
+    let candidates: Vec<(String, u32)> = {
+        let mut list = vec![
+            (
+                "/usr/share/fonts/opentype/misans/MiSans-Regular.otf".to_string(),
+                0,
+            ),
+            (
+                "/usr/share/fonts/truetype/misans/MiSans-Regular.ttf".to_string(),
+                0,
+            ),
+            ("/usr/share/fonts/misans/MiSans-Regular.otf".to_string(), 0),
+            ("/usr/share/fonts/misans/MiSans-Regular.ttf".to_string(), 0),
+        ];
+        // 首选 fontconfig 解析结果，覆盖各发行版/Flatpak 的字体实际路径与 face index
+        list.extend(query_fontconfig_cjk_candidates());
+        for (path, index) in [
+            // Noto Sans CJK 的 OTC 中 index 2 为简体中文（SC）字形
+            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+            ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2),
+            (
+                "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+                2,
+            ),
+            (
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                2,
+            ),
+            (
+                "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+                0,
+            ),
+            (
+                "/usr/share/fonts/adobe-source-han-sans/SourceHanSans.ttc",
+                0,
+            ),
+            ("/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc", 0),
+            (
+                "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+                0,
+            ),
+            ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+            ("/System/Library/Fonts/PingFang.ttc", 0),
+        ] {
+            list.push((path.to_string(), index));
+        }
+        list
+    };
+
     let mut fonts = FontDefinitions::default();
-    for path in &candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
+    let mut loaded = false;
+    for (path, index) in &candidates {
+        if let Some(data) = try_load_cjk_font(path, *index) {
+            tracing::info!("loaded CJK font: {path} (index={index})");
+            fonts.font_data.insert("cjk".into(), Arc::new(data));
             fonts
                 .families
                 .entry(FontFamily::Proportional)
@@ -4382,8 +5017,12 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
                 .entry(FontFamily::Monospace)
                 .or_default()
                 .push("cjk".into());
+            loaded = true;
             break;
         }
+    }
+    if !loaded {
+        tracing::warn!("no usable CJK font found; Chinese text may render as tofu");
     }
     ctx.set_fonts(fonts);
 }
@@ -4476,12 +5115,21 @@ fn check_send_awaiting_timeout(
     }
 }
 
+/// Remove exactly the files one send carried from the queue, keeping
+/// anything appended while that send was in flight (FIX_PLAN 2.2).
+/// Never an unconditional `clear()`.
+fn remove_sent_files(send_queue: &mut Vec<PathBuf>, sending_files: &[PathBuf]) {
+    send_queue.retain(|p| !sending_files.contains(p));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_terminal_send_transfer(
     tr: &TransferSnapshot,
     on_send_screen: bool,
     send_awaiting_result: &mut bool,
     send_awaiting_since: &mut Option<std::time::Instant>,
     send_queue: &mut Vec<PathBuf>,
+    sending_files: &mut Vec<PathBuf>,
     send_result_overlay: &mut Option<(bool, String, std::time::Instant)>,
     now: std::time::Instant,
 ) -> bool {
@@ -4495,12 +5143,121 @@ fn handle_terminal_send_transfer(
         };
         *send_result_overlay = Some((!tr.failed, detail, now + std::time::Duration::from_secs(2)));
         if !tr.failed {
-            send_queue.clear();
+            // Only this send's snapshot leaves the queue; files added
+            // during the send survive for the next one.
+            remove_sent_files(send_queue, sending_files);
         }
+        sending_files.clear();
         true
     } else {
         false
     }
+}
+
+/// Best-effort OS version string for the UI-size diagnostic log, resolved
+/// once and cached (FIX_PLAN 2.6-5). Windows reads the registry via
+/// `reg query` (no extra dependency); Linux reads `/etc/os-release`.
+fn os_version_string() -> &'static str {
+    static OS_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OS_VERSION.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let output = std::process::Command::new("reg")
+                .args([
+                    "query",
+                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            if let Ok(output) = output {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut product = None;
+                let mut display = None;
+                let mut build = None;
+                for line in text.lines() {
+                    let mut parts = line.split_whitespace();
+                    let (Some(name), Some(_kind)) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    let value = parts.collect::<Vec<_>>().join(" ");
+                    if value.is_empty() {
+                        continue;
+                    }
+                    match name {
+                        "ProductName" => product = Some(value),
+                        "DisplayVersion" => display = Some(value),
+                        "CurrentBuildNumber" => build = Some(value),
+                        _ => {}
+                    }
+                }
+                let mut segments = vec![product.unwrap_or_else(|| "Windows".into())];
+                if let Some(display) = display {
+                    segments.push(display);
+                }
+                if let Some(build) = build {
+                    segments.push(format!("build {build}"));
+                }
+                return format!("{} ({})", segments.join(" "), std::env::consts::ARCH);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(text) = std::fs::read_to_string("/etc/os-release") {
+                for line in text.lines() {
+                    if let Some(name) = line.strip_prefix("PRETTY_NAME=") {
+                        let name = name.trim().trim_matches('"');
+                        if !name.is_empty() {
+                            return format!("{name} ({})", std::env::consts::ARCH);
+                        }
+                    }
+                }
+            }
+        }
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    })
+}
+
+/// Emit one UI-size diagnostic line at startup and whenever the window
+/// geometry / DPI changes, de-duplicated by signature so identical frames
+/// do not spam the log (FIX_PLAN 2.6-5, for the Win10 high-DPI reports).
+fn log_ui_size_diag(ctx: &egui::Context, last: &mut Option<String>, window: &'static str) {
+    let (outer_rect, inner_rect) = ctx.input(|i| {
+        let viewport = i.viewport();
+        (viewport.outer_rect, viewport.inner_rect)
+    });
+    let screen_rect = ctx.screen_rect();
+    let inner_size = match inner_rect {
+        Some(r) => r.size(),
+        None => screen_rect.size(),
+    };
+    let pixels_per_point = ctx.pixels_per_point();
+    // Rounded signature: sub-point jitter does not count as a change.
+    let outer_sig = match outer_rect {
+        Some(r) => format!("{:.0}x{:.0}", r.width(), r.height()),
+        None => "none".to_string(),
+    };
+    let signature = format!(
+        "ppp={pixels_per_point:.2} screen={:.0}x{:.0} outer={outer_sig} inner={:.0}x{:.0}",
+        screen_rect.width(),
+        screen_rect.height(),
+        inner_size.x,
+        inner_size.y,
+    );
+    if last.as_deref() == Some(signature.as_str()) {
+        return;
+    }
+    tracing::info!(
+        window,
+        pixels_per_point,
+        screen_rect = ?screen_rect,
+        outer_rect = ?outer_rect,
+        inner_size = ?inner_size,
+        os_version = os_version_string(),
+        "UI size diagnostic"
+    );
+    *last = Some(signature);
 }
 
 #[cfg(test)]
@@ -4599,10 +5356,11 @@ mod tests {
     }
 
     #[test]
-    fn failed_send_transfer_preserves_queue_while_success_clears_it() {
+    fn failed_send_transfer_preserves_queue_while_success_removes_sent_snapshot() {
         let mut awaiting = true;
         let mut since = Some(std::time::Instant::now());
         let mut queue = vec![PathBuf::from("a.pdf"), PathBuf::from("b.jpg")];
+        let mut sending = queue.clone();
         let mut overlay = None;
         let now = std::time::Instant::now();
 
@@ -4612,29 +5370,70 @@ mod tests {
             &mut awaiting,
             &mut since,
             &mut queue,
+            &mut sending,
             &mut overlay,
             now,
         ));
         assert!(!awaiting);
         assert!(since.is_none());
         assert_eq!(queue.len(), 2);
+        assert!(sending.is_empty());
         assert!(matches!(overlay, Some((false, _, _))));
 
         awaiting = true;
         since = Some(now);
+        sending = queue.clone();
         assert!(handle_terminal_send_transfer(
             &sample_send_transfer(false),
             true,
             &mut awaiting,
             &mut since,
             &mut queue,
+            &mut sending,
             &mut overlay,
             now,
         ));
         assert!(!awaiting);
         assert!(since.is_none());
         assert!(queue.is_empty());
+        assert!(sending.is_empty());
         assert!(matches!(overlay, Some((true, _, _))));
+    }
+
+    #[test]
+    fn files_added_during_send_survive_success_terminal_state() {
+        // FIX_PLAN 2.2: the send carried a.pdf + b.jpg; c.zip was appended
+        // while it was in flight and must not be swallowed on success.
+        let mut awaiting = true;
+        let mut since = Some(std::time::Instant::now());
+        let mut queue = vec![
+            PathBuf::from("a.pdf"),
+            PathBuf::from("b.jpg"),
+            PathBuf::from("c.zip"),
+        ];
+        let mut sending = vec![PathBuf::from("a.pdf"), PathBuf::from("b.jpg")];
+        let mut overlay = None;
+        let now = std::time::Instant::now();
+
+        assert!(handle_terminal_send_transfer(
+            &sample_send_transfer(false),
+            true,
+            &mut awaiting,
+            &mut since,
+            &mut queue,
+            &mut sending,
+            &mut overlay,
+            now,
+        ));
+        assert_eq!(queue, vec![PathBuf::from("c.zip")]);
+        assert!(sending.is_empty());
+
+        // The pure helper itself: retain-only, never clear.
+        let mut queue = vec![PathBuf::from("x.pdf"), PathBuf::from("y.pdf")];
+        remove_sent_files(&mut queue, &[PathBuf::from("x.pdf")]);
+        assert_eq!(queue, vec![PathBuf::from("y.pdf")]);
+        remove_sent_files(&mut queue, &[]);
+        assert_eq!(queue, vec![PathBuf::from("y.pdf")]);
     }
 
     #[test]
@@ -4644,5 +5443,61 @@ mod tests {
         assert_eq!(read_file_capped(&path, 10).unwrap(), b"0123456789");
         assert!(read_file_capped(&path, 9).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clamped_window_size_adapts_across_dpi_work_areas() {
+        // Unknown work area keeps desired size unchanged.
+        assert_eq!(
+            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], None),
+            [WIN_W, WIN_H_SETTINGS]
+        );
+        // 1080p @ 100% (work area ~1920x1040): fits without clamping.
+        assert_eq!(
+            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], Some([1920.0, 1040.0])),
+            [WIN_W, WIN_H_SETTINGS]
+        );
+        // 1080p @ 150% (work area ~1280x693): clamps height to work_h - 24.
+        assert_eq!(
+            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], Some([1280.0, 693.0])),
+            [WIN_W, 669.0]
+        );
+        // 1080p @ 250% or tiny logical viewport (work area 420x400): clamps both axes.
+        assert_eq!(
+            clamped_window_size_for_work_area([WIN_W, WIN_H_LOGIN], Some([420.0, 400.0])),
+            [396.0, 384.0]
+        );
+    }
+
+    #[test]
+    fn parse_fc_match_output_filters_invalid_and_deduplicates() {
+        let raw = "\
+/usr/share/fonts/SF-Pro/SF-Pro-Text-Regular.otf\t0
+/usr/share/fonts/wenquanyi/wenquanyi_11pt.pcf\t0
+/usr/share/fonts/wenquanyi/wenquanyi_11pt.pcf.gz\t0
+malformed-line
+/usr/share/fonts/PingFang/PingFang.ttc\tnotanumber
+/usr/share/fonts/PingFang/PingFang.ttc\t2
+/usr/share/fonts/PingFang/PingFang.ttc\t2
+/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.TTC\t1
+";
+        let parsed = parse_fc_match_output(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ("/usr/share/fonts/SF-Pro/SF-Pro-Text-Regular.otf".into(), 0),
+                ("/usr/share/fonts/PingFang/PingFang.ttc".into(), 2),
+                (
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.TTC".into(),
+                    1
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn try_load_cjk_font_bytes_rejects_invalid_data() {
+        assert!(try_load_cjk_font_bytes(Vec::new(), 0).is_none());
+        assert!(try_load_cjk_font_bytes(b"not a font".to_vec(), 0).is_none());
     }
 }

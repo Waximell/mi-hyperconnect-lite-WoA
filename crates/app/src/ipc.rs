@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, BufReader, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -120,10 +120,27 @@ fn handle_open_send_request(
     }
 }
 
+/// Remove only the paths that were already confirmed written to the send
+/// window, preserving any files appended to `pending` while init events were
+/// in flight.
+fn remove_sent_pending_files(pending: &mut Vec<PathBuf>, sent: &[PathBuf]) {
+    for delivered in sent {
+        if let Some(pos) = pending.iter().position(|p| p == delivered) {
+            pending.remove(pos);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IpcEndpoint {
     pub port: u16,
     pub token: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub exe_path: Option<PathBuf>,
+    #[serde(default)]
+    pub pid: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -238,6 +255,9 @@ pub async fn run_server(
     save_endpoint(&IpcEndpoint {
         port,
         token: token.clone(),
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        exe_path: std::env::current_exe().ok(),
+        pid: Some(std::process::id()),
     })?;
     tracing::info!("daemon IPC listening on 127.0.0.1:{port}");
     run_server_on_listener(
@@ -390,15 +410,17 @@ async fn run_server_on_listener(
             } else {
                 None
             };
-            let init_events = {
-                let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let (init_events, sent_pending_files) = {
+                let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 let mut evs = g.events();
-                if hello.is_send_client && !g.pending_send_files.is_empty() {
-                    evs.push(DaemonEvent::AppendSendFiles(std::mem::take(
-                        &mut g.pending_send_files,
-                    )));
-                }
-                evs
+                let pending = if hello.is_send_client && !g.pending_send_files.is_empty() {
+                    let cloned = g.pending_send_files.clone();
+                    evs.push(DaemonEvent::AppendSendFiles(cloned.clone()));
+                    cloned
+                } else {
+                    Vec::new()
+                };
+                (evs, pending)
             };
             for ev in init_events {
                 if let Ok(json) = serde_json::to_vec(&ev)
@@ -407,6 +429,11 @@ async fn run_server_on_listener(
                     return;
                 }
             }
+            if !sent_pending_files.is_empty() {
+                let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                remove_sent_pending_files(&mut g.pending_send_files, &sent_pending_files);
+            }
+            let snapshot_lag = snapshot.clone();
             let mut writer_task = tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
@@ -417,7 +444,27 @@ async fn run_server_on_listener(
                                 break;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                "IPC client lagged behind daemon broadcast by {skipped} event(s); resending snapshot"
+                            );
+                            let resync = {
+                                let g = snapshot_lag.lock().unwrap_or_else(|e| e.into_inner());
+                                g.events()
+                            };
+                            let mut failed = false;
+                            for ev in resync {
+                                if let Ok(json) = serde_json::to_vec(&ev)
+                                    && !write_line_timeout(&mut write_half, &json).await
+                                {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            if failed {
+                                break;
+                            }
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -621,6 +668,10 @@ fn connect_client_at(
                     repaint.request_repaint();
                 }
             }
+            // Explicitly drop sender and wake egui immediately so an idle remote
+            // window closes promptly when the daemon exits.
+            drop(evt_tx);
+            repaint.request_repaint();
         })?;
 
     Ok(DaemonHandle {
@@ -751,10 +802,401 @@ impl Drop for SendClientGuard {
     }
 }
 
+fn paths_refer_to_same_exe(a: &Path, b: &Path) -> bool {
+    let norm_a = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let norm_b = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    if cfg!(windows) {
+        norm_a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&norm_b.to_string_lossy())
+    } else {
+        norm_a == norm_b
+    }
+}
+
+fn should_takeover_running_daemon(
+    running: &IpcEndpoint,
+    current_version: &str,
+    current_exe: Option<&Path>,
+) -> bool {
+    if let (Some(running_exe), Some(cur_exe)) = (running.exe_path.as_deref(), current_exe)
+        && paths_refer_to_same_exe(running_exe, cur_exe)
+    {
+        return false;
+    }
+    match running.version.as_deref() {
+        // Legacy daemons (<= v2.4.1) did not record `version` in `daemon.ipc`.
+        None => true,
+        Some(running_ver) => mi_core::updater::is_newer_version(current_version, running_ver),
+    }
+}
+
+fn is_dev_build_path(path: &Path) -> bool {
+    let mut saw_target = false;
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+        {
+            saw_target = true;
+            continue;
+        }
+        if saw_target && ancestor.join("Cargo.toml").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_old_exe_to_delete(old_exe: &Path, current_exe: &Path) -> bool {
+    if paths_refer_to_same_exe(old_exe, current_exe) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(old_exe) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Some(name) = old_exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let expected_name = if cfg!(windows) {
+        "mi-hyperconnect.exe"
+    } else {
+        "mi-hyperconnect"
+    };
+    if !name.eq_ignore_ascii_case(expected_name) {
+        return false;
+    }
+    !is_dev_build_path(old_exe)
+}
+
+fn remove_old_exe_with_retry(old_exe: &Path, current_exe: &Path) -> bool {
+    if !is_safe_old_exe_to_delete(old_exe, current_exe) {
+        return false;
+    }
+    for _ in 0..20 {
+        match std::fs::remove_file(old_exe) {
+            Ok(()) => {
+                tracing::info!("removed superseded old executable: {}", old_exe.display());
+                return true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => std::thread::sleep(Duration::from_millis(150)),
+        }
+    }
+    tracing::warn!(
+        "could not remove superseded old executable (still locked or read-only): {}",
+        old_exe.display()
+    );
+    false
+}
+
+fn send_shutdown_to_endpoint(ep: &IpcEndpoint) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    if perform_client_handshake(&mut stream, &ep.token, false, false, false, &[]).is_err() {
+        return false;
+    }
+    let Ok(json) = serde_json::to_string(&DaemonCommand::Shutdown) else {
+        return false;
+    };
+    writeln!(stream, "{json}").is_ok() && stream.flush().is_ok()
+}
+
+#[cfg(target_os = "windows")]
+fn list_other_running_exe_paths(current_exe: &Path) -> Vec<(u32, PathBuf)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let current_pid = std::process::id();
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Process -Name 'mi-hyperconnect' -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path) { Write-Output ($_.Id.ToString() + '|' + $_.Path) } } catch {} }";
+    let Ok(out) = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut found = Vec::new();
+    for line in stdout.lines() {
+        if let Some((pid_s, path_s)) = line.trim().split_once('|')
+            && let Ok(pid) = pid_s.trim().parse::<u32>()
+            && pid != current_pid
+        {
+            let path = PathBuf::from(path_s.trim());
+            if !paths_refer_to_same_exe(&path, current_exe) {
+                found.push((pid, path));
+            }
+        }
+    }
+    found
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn encode_utf8_base64_for_ps(s: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod force_stop_tests {
+    use super::*;
+
+    #[test]
+    fn build_force_stop_script_handles_single_target_and_special_quotes() {
+        let path = PathBuf::from(r"C:\Users\O'Brien\’小米\mi-hyperconnect.exe");
+        let script = build_force_stop_script(&[(1234, path.clone()), (9999, path.clone())], 9999)
+            .expect("script");
+        assert!(!script.contains("@(@("));
+        assert!(script.contains("FromBase64String('"));
+        assert!(script.contains("Get-Process -Id 1234"));
+        assert!(!script.contains("Get-Process -Id 9999"));
+        assert!(script.contains("Stop-Process -Id 1234 -Force -ErrorAction Stop"));
+        assert_eq!(encode_utf8_base64_for_ps("abc"), "YWJj");
+        assert_eq!(encode_utf8_base64_for_ps("ab"), "YWI=");
+        assert_eq!(encode_utf8_base64_for_ps("a"), "YQ==");
+        assert!(build_force_stop_script(&[(9999, path)], 9999).is_none());
+    }
+}
+
+/// Build a PowerShell script that re-verifies each target PID's executable path
+/// right before stopping it. Emits one standalone statement per target (never
+/// nested `@(@(...))` arrays, which PowerShell flattens when `targets.len() == 1`,
+/// I3-1) and passes paths as UTF-8 Base64 so quotes/Unicode cannot break parsing (I3-2).
+#[cfg(any(target_os = "windows", test))]
+fn build_force_stop_script(targets: &[(u32, PathBuf)], current_pid: u32) -> Option<String> {
+    let stmts: Vec<String> = targets
+        .iter()
+        .filter(|(pid, _)| *pid != current_pid)
+        .map(|(pid, path)| {
+            let b64 = encode_utf8_base64_for_ps(&path.to_string_lossy());
+            format!(
+                "try {{ \
+                   $exp = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}')); \
+                   $p = Get-Process -Id {pid} -ErrorAction Stop; \
+                   if (-not $p.Path) {{ Write-Output ('NOPATH|{pid}') }} \
+                   elseif ([string]::Equals($p.Path, $exp, [System.StringComparison]::OrdinalIgnoreCase)) {{ \
+                     Stop-Process -Id {pid} -Force -ErrorAction Stop; \
+                     Write-Output ('STOPPED|{pid}|' + $p.Path) \
+                   }} else {{ \
+                     Write-Output ('MISMATCH|{pid}|' + $p.Path + '|expected=' + $exp) \
+                   }} \
+                 }} catch {{ Write-Output ('ERR|{pid}|' + $_.Exception.Message) }}"
+            )
+        })
+        .collect();
+    if stmts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; {}",
+        stmts.join("; ")
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn force_stop_windows_pids(targets: &[(u32, PathBuf)]) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(script) = build_force_stop_script(targets, std::process::id()) else {
+        return;
+    };
+    tracing::info!(
+        count = targets.len(),
+        targets = ?targets,
+        "verifying identity before stopping older mi-hyperconnect processes"
+    );
+    match std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) => {
+            if !out.status.success() {
+                tracing::warn!(
+                    status = ?out.status.code(),
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "force_stop_windows_pids powershell exited non-zero"
+                );
+            }
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(rest) = line.strip_prefix("STOPPED|") {
+                    tracing::info!("stopped superseded process: {rest}");
+                } else if let Some(rest) = line.strip_prefix("MISMATCH|") {
+                    tracing::warn!("skipped stopping PID due to exe path mismatch: {rest}");
+                } else if let Some(rest) = line.strip_prefix("NOPATH|") {
+                    tracing::warn!("skipped stopping PID with unreadable exe path: {rest}");
+                } else if let Some(rest) = line.strip_prefix("ERR|") {
+                    tracing::warn!("failed inspecting/stopping PID: {rest}");
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!("failed to spawn powershell for force_stop_windows_pids: {err}");
+        }
+    }
+}
+
+/// If an older version of Mi HyperConnect Lite is currently running as the
+/// background daemon, gracefully shut it down over IPC (falling back to
+/// stopping its exact process on Windows), wait for the daemon mutex to
+/// release, and delete the superseded old executable so the new version
+/// fully takes over the tray icon and background service.
+pub fn takeover_older_daemon_if_needed() -> bool {
+    let Some(ep) = load_endpoint() else {
+        return false;
+    };
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    if !should_takeover_running_daemon(&ep, env!("CARGO_PKG_VERSION"), Some(&current_exe)) {
+        return false;
+    }
+    tracing::info!(
+        running_version = ?ep.version,
+        running_exe = ?ep.exe_path,
+        current_version = env!("CARGO_PKG_VERSION"),
+        "detected older running daemon; initiating automatic takeover"
+    );
+
+    let mut old_exes: Vec<PathBuf> = Vec::new();
+    if let Some(p) = ep.exe_path.clone()
+        && !paths_refer_to_same_exe(&p, &current_exe)
+    {
+        old_exes.push(p);
+    }
+    #[cfg(target_os = "windows")]
+    let mut other_procs = list_other_running_exe_paths(&current_exe);
+    #[cfg(target_os = "windows")]
+    for (_, path) in &other_procs {
+        if !old_exes.iter().any(|e| paths_refer_to_same_exe(e, path)) {
+            old_exes.push(path.clone());
+        }
+    }
+
+    let _ = send_shutdown_to_endpoint(&ep);
+    let mut released = false;
+    for _ in 0..35 {
+        if let Some(probe) = crate::single_instance::acquire_daemon() {
+            drop(probe);
+            released = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    #[cfg(target_os = "windows")]
+    if !released {
+        other_procs = list_other_running_exe_paths(&current_exe);
+        // Prefer the UTF-8 JSON `daemon.ipc` endpoint path over process enum
+        // when deduplicating by PID (prevents mangled non-ASCII paths from winning).
+        let mut targets: Vec<(u32, PathBuf)> = Vec::new();
+        if let Some(pid) = ep.pid
+            && pid != std::process::id()
+            && let Some(ref exe_path) = ep.exe_path
+            && !paths_refer_to_same_exe(exe_path, &current_exe)
+        {
+            targets.push((pid, exe_path.clone()));
+        }
+        for (pid, path) in other_procs {
+            if !targets.iter().any(|(p, _)| *p == pid) {
+                targets.push((pid, path));
+            }
+        }
+        force_stop_windows_pids(&targets);
+        for _ in 0..20 {
+            if let Some(probe) = crate::single_instance::acquire_daemon() {
+                drop(probe);
+                released = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    if released {
+        #[cfg(target_os = "windows")]
+        if !old_exes.is_empty() {
+            let remaining_targets: Vec<(u32, PathBuf)> = list_other_running_exe_paths(&current_exe)
+                .into_iter()
+                .filter(|(_, p)| old_exes.iter().any(|old| paths_refer_to_same_exe(old, p)))
+                .collect();
+            if !remaining_targets.is_empty() {
+                force_stop_windows_pids(&remaining_targets);
+                for _ in 0..15 {
+                    let still_running = list_other_running_exe_paths(&current_exe)
+                        .into_iter()
+                        .any(|(_, p)| old_exes.iter().any(|old| paths_refer_to_same_exe(old, &p)));
+                    if !still_running {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        if let Some(latest) = load_endpoint()
+            && latest.port == ep.port
+            && tokens_equal(&latest.token, &ep.token)
+        {
+            remove_endpoint();
+        }
+        for old_exe in &old_exes {
+            let _ = remove_old_exe_with_retry(old_exe, &current_exe);
+        }
+    } else {
+        tracing::warn!("older daemon did not release mutex in time; continuing startup");
+    }
+    released
+}
+
 pub fn ensure_daemon_and_connect(
     repaint: egui::Context,
     is_send_client: bool,
 ) -> Result<DaemonHandle> {
+    let _ = takeover_older_daemon_if_needed();
     if let Ok(h) = connect_client(repaint.clone(), is_send_client) {
         return Ok(h);
     }
@@ -987,6 +1429,18 @@ mod tests {
     }
 
     #[test]
+    fn remove_sent_pending_files_keeps_newly_appended_items() {
+        let mut pending = vec![
+            PathBuf::from("a.txt"),
+            PathBuf::from("b.txt"),
+            PathBuf::from("c.txt"),
+        ];
+        let sent = vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")];
+        remove_sent_pending_files(&mut pending, &sent);
+        assert_eq!(pending, vec![PathBuf::from("c.txt")]);
+    }
+
+    #[test]
     fn run_server_mutual_auth_accepts_valid_and_rejects_wrong_token() {
         let token = "server-integration-token-12345678".to_string();
         let (cmd_tx, _cmd_rx) = tmpsc::channel(4);
@@ -1123,5 +1577,102 @@ mod tests {
         );
         drop(handle);
         mock_server.join().unwrap();
+    }
+
+    #[test]
+    fn takeover_decision_only_replaces_strictly_older_or_legacy_daemons() {
+        let old_path = PathBuf::from(r"C:\Apps\old\mi-hyperconnect.exe");
+        let new_path = PathBuf::from(r"C:\Apps\new\mi-hyperconnect.exe");
+
+        // Legacy daemon (<= v2.4.1) with no version field triggers takeover.
+        let legacy = IpcEndpoint {
+            port: 12345,
+            token: "t".into(),
+            version: None,
+            exe_path: None,
+            pid: None,
+        };
+        assert!(should_takeover_running_daemon(
+            &legacy,
+            "2.4.2",
+            Some(&new_path)
+        ));
+
+        // Strictly older daemon from another path triggers takeover.
+        let older = IpcEndpoint {
+            port: 12345,
+            token: "t".into(),
+            version: Some("2.4.1".into()),
+            exe_path: Some(old_path.clone()),
+            pid: Some(100),
+        };
+        assert!(should_takeover_running_daemon(
+            &older,
+            "2.4.2",
+            Some(&new_path)
+        ));
+
+        // Same version or newer running daemon must NOT be replaced.
+        let same = IpcEndpoint {
+            version: Some("2.4.2".into()),
+            ..older.clone()
+        };
+        assert!(!should_takeover_running_daemon(
+            &same,
+            "2.4.2",
+            Some(&new_path)
+        ));
+        let newer = IpcEndpoint {
+            version: Some("2.5.0".into()),
+            ..older.clone()
+        };
+        assert!(!should_takeover_running_daemon(
+            &newer,
+            "2.4.2",
+            Some(&new_path)
+        ));
+
+        // Same executable path must never self-terminate.
+        assert!(!should_takeover_running_daemon(
+            &older,
+            "2.4.2",
+            Some(&old_path)
+        ));
+    }
+
+    #[test]
+    fn safe_old_exe_cleanup_checks_filename_identity_and_dev_paths() {
+        let root = std::env::temp_dir().join(format!("mhc-takeover-{}", uuid::Uuid::new_v4()));
+        let old_dir = root.join("old");
+        let new_dir = root.join("new");
+        let dev_dir = root.join("repo").join("target").join("release");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        std::fs::write(root.join("repo").join("Cargo.toml"), b"[workspace]").unwrap();
+
+        let exe_name = if cfg!(windows) {
+            "mi-hyperconnect.exe"
+        } else {
+            "mi-hyperconnect"
+        };
+        let old_exe = old_dir.join(exe_name);
+        let new_exe = new_dir.join(exe_name);
+        let other_exe = old_dir.join("other.exe");
+        let dev_exe = dev_dir.join(exe_name);
+        std::fs::write(&old_exe, b"old").unwrap();
+        std::fs::write(&new_exe, b"new").unwrap();
+        std::fs::write(&other_exe, b"other").unwrap();
+        std::fs::write(&dev_exe, b"dev").unwrap();
+
+        assert!(!is_safe_old_exe_to_delete(&new_exe, &new_exe));
+        assert!(!is_safe_old_exe_to_delete(&other_exe, &new_exe));
+        assert!(!is_safe_old_exe_to_delete(&dev_exe, &new_exe));
+        assert!(is_safe_old_exe_to_delete(&old_exe, &new_exe));
+        assert!(remove_old_exe_with_retry(&old_exe, &new_exe));
+        assert!(!old_exe.exists());
+        assert!(dev_exe.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
