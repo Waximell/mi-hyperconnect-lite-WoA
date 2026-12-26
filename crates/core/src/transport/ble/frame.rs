@@ -1,4 +1,5 @@
 //! Pure-Rust Lyra BLE link-layer packet framing (`0x55 0xAA`, 12-bit length, sequence flags, IEEE CRC-32).
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 use crate::Result;
 use anyhow::{Context, ensure};
 
