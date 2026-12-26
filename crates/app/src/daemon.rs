@@ -2715,7 +2715,7 @@ where
                                             ble_last_cycle = now;
                                         }
                                         if peripheral_unhealthy {
-                                            drop(ble_peripheral.take());
+                                            let _ = ble_peripheral.take();
                                             drop(ble_inbound_rx.take());
                                             let dev_name_ble = lock_unpoisoned(&cfg).device_name.clone();
                                             let (p, irx) = start_ble_peripheral_for(
@@ -3931,7 +3931,7 @@ where
                                         (&device_name_change, &active_account)
                                     {
                                         if service_running {
-                                            drop(ble_peripheral.take());
+                                            let _ = ble_peripheral.take();
                                             drop(ble_inbound_rx.take());
                                             let (p, irx) = start_ble_peripheral_for(
                                                 &rec.user_id,
@@ -4195,9 +4195,9 @@ where
                                     for h in ble_inbound_aborts.drain(..) {
                                         h.abort();
                                     }
-                                    drop(ble_watcher.take());
+                                    let _ = ble_watcher.take();
                                     drop(ble_rx.take());
-                                    drop(ble_peripheral.take());
+                                    let _ = ble_peripheral.take();
                                     drop(ble_inbound_rx.take());
                                     drop(lan_listener.take());
                                     mdns_watcher.shutdown();
