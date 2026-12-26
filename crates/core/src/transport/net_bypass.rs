@@ -13,6 +13,8 @@ mod imp {
     const IPPROTO_IP: i32 = 0;
     const IP_UNICAST_IF: i32 = 31;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const MAX_TABLE_BYTES: usize = 4 * 1024 * 1024;
+    const TABLE_GROWTH_SLACK_BYTES: usize = 4096;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -36,40 +38,119 @@ mod imp {
         fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
     }
 
-    /// Look up the Windows interface index (`IfIndex`) owning `local_ip`.
-    pub fn interface_index_for_ipv4(local_ip: Ipv4Addr) -> Option<u32> {
-        if local_ip.is_unspecified() || local_ip.is_loopback() {
-            return None;
-        }
-        let target_nbo = u32::from_ne_bytes(local_ip.octets());
+    /// Fetch a 4-byte aligned `MIB_IPADDRTABLE` buffer with growth slack and bounded
+    /// retry on `ERROR_INSUFFICIENT_BUFFER` (122), matching `discovery.rs` (`R2-L01`).
+    fn fetch_ip_addr_table_with(
+        mut get_table: impl FnMut(*mut u8, &mut u32) -> u32,
+    ) -> Option<Vec<u32>> {
         let mut size: u32 = 0;
-        // SAFETY: Passing null buffer with mutable `size` queries the required byte count.
-        let rc = unsafe { GetIpAddrTable(core::ptr::null_mut(), &mut size, 0) };
+        let rc = get_table(core::ptr::null_mut(), &mut size);
         if rc != ERROR_INSUFFICIENT_BUFFER && rc != 0 {
             return None;
         }
-        if !(4..=4 * 1024 * 1024).contains(&size) {
+        if !(4..=MAX_TABLE_BYTES).contains(&(size as usize)) {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
-        // SAFETY: `buf` has length `size` bytes matching the writable pointer passed to Win32.
-        let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr(), &mut size, 0) };
-        if rc != 0 {
+        for _ in 0..2 {
+            let alloc_bytes = (size as usize)
+                .saturating_add(TABLE_GROWTH_SLACK_BYTES)
+                .min(MAX_TABLE_BYTES);
+            let words = alloc_bytes.div_ceil(4);
+            let mut buf = vec![0u32; words];
+            let mut buf_size = alloc_bytes as u32;
+            let rc = get_table(buf.as_mut_ptr().cast::<u8>(), &mut buf_size);
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                size = buf_size;
+                if !(4..=MAX_TABLE_BYTES).contains(&(size as usize)) {
+                    return None;
+                }
+                continue;
+            }
+            if rc == 0 && (buf_size as usize) >= 4 {
+                return Some(buf);
+            }
             return None;
         }
-        let count = u32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
+        None
+    }
+
+    fn lookup_if_index_in_table(buf: &[u32], local_ip: Ipv4Addr) -> Option<u32> {
+        let target_nbo = u32::from_ne_bytes(local_ip.octets());
+        let count = (*buf.first()?) as usize;
         let row_size = core::mem::size_of::<MibIpAddrRow>();
-        let max_rows = (buf.len().saturating_sub(4)) / row_size;
-        // SAFETY: `buf.len() >= 4`, so `add(4)` stays inside the allocation; rows are read unaligned.
-        let rows_ptr = unsafe { buf.as_ptr().add(4) as *const MibIpAddrRow };
-        for i in 0..count.min(max_rows) {
-            // SAFETY: `i < max_rows` guarantees `rows_ptr.add(i)` fits within `buf`.
-            let row = unsafe { core::ptr::read_unaligned(rows_ptr.add(i)) };
+        let max_rows = (buf.len().saturating_mul(4).saturating_sub(4)) / row_size;
+        let safe_count = count.min(max_rows);
+        // SAFETY: `buf` is 4-byte aligned and starts with a `u32` count followed by
+        // at least `safe_count` `MibIpAddrRow` entries within `buf`'s allocated bounds.
+        let rows = unsafe {
+            core::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MibIpAddrRow>(), safe_count)
+        };
+        for row in rows {
             if row.dw_addr == target_nbo && row.dw_index != 0 {
                 return Some(row.dw_index);
             }
         }
         None
+    }
+
+    /// Look up the Windows interface index (`IfIndex`) owning `local_ip`.
+    pub fn interface_index_for_ipv4(local_ip: Ipv4Addr) -> Option<u32> {
+        if local_ip.is_unspecified() || local_ip.is_loopback() {
+            return None;
+        }
+        let buf = fetch_ip_addr_table_with(|ptr, size| {
+            // SAFETY: When `ptr` is null, `GetIpAddrTable` only writes the required byte count to
+            // `size`; when non-null, `ptr` points to a 4-byte aligned writable buffer of `*size` bytes.
+            unsafe { GetIpAddrTable(ptr, size, 0) }
+        })?;
+        lookup_if_index_in_table(&buf, local_ip)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_ip_addr_table_retry() {
+        let target = Ipv4Addr::new(192, 168, 5, 42);
+        let row = MibIpAddrRow {
+            dw_addr: u32::from_ne_bytes(target.octets()),
+            dw_index: 17,
+            dw_mask: u32::from_ne_bytes([255, 255, 255, 0]),
+            dw_bcast_addr: 1,
+            dw_reasm_size: 65535,
+            unused1: 0,
+            w_type: 1,
+        };
+        let row_bytes = core::mem::size_of::<MibIpAddrRow>();
+        let mut calls = 0u32;
+        let buf = fetch_ip_addr_table_with(|ptr, size| {
+            calls += 1;
+            if ptr.is_null() {
+                *size = (4 + row_bytes) as u32;
+                return ERROR_INSUFFICIENT_BUFFER;
+            }
+            if calls == 2 {
+                // Simulate table growing beyond initial slack between probe and fill.
+                *size = (4 + row_bytes + TABLE_GROWTH_SLACK_BYTES + 64) as u32;
+                return ERROR_INSUFFICIENT_BUFFER;
+            }
+            assert!((*size as usize) >= 4 + row_bytes);
+            // SAFETY: `ptr` points to a valid 4-byte aligned buffer of at least `4 + row_bytes`.
+            unsafe {
+                ptr.cast::<u32>().write(1);
+                core::ptr::copy_nonoverlapping(
+                    (&row as *const MibIpAddrRow).cast::<u8>(),
+                    ptr.add(4),
+                    row_bytes,
+                );
+            }
+            *size = (4 + row_bytes) as u32;
+            0
+        })
+        .expect("second attempt after ERROR_INSUFFICIENT_BUFFER must succeed");
+        assert_eq!(calls, 3);
+        assert_eq!(lookup_if_index_in_table(&buf, target), Some(17));
+        assert_eq!(
+            lookup_if_index_in_table(&buf, Ipv4Addr::new(10, 0, 0, 1)),
+            None
+        );
     }
 
     /// Force outbound packets from `socket` onto the physical interface owning `local_ip`
@@ -253,13 +334,19 @@ mod imp {
 
 pub use imp::{interface_index_for_ipv4, is_tunnel_or_virtual_adapter_ip, tune_tcp_stream_buffers};
 
-/// Bind an IPv4 UDP socket to `local_ip:0` and pin outbound routing to that physical NIC
+/// Bind an IPv4 UDP socket to `(local_ip, port)` and pin outbound routing to that physical NIC
 /// (bypassing Clash/Mihomo/sing-box TUN routes on Windows).
-pub async fn bind_udp_to_local(local_ip: Ipv4Addr) -> io::Result<UdpSocket> {
-    let std_sock = std::net::UdpSocket::bind((local_ip, 0))?;
+pub async fn bind_udp_to_local_port(local_ip: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
+    let std_sock = std::net::UdpSocket::bind((local_ip, port))?;
     std_sock.set_nonblocking(true)?;
     imp::apply_unicast_if(&std_sock, local_ip);
     UdpSocket::from_std(std_sock)
+}
+
+/// Bind an IPv4 UDP socket to `local_ip:0` and pin outbound routing to that physical NIC
+/// (bypassing Clash/Mihomo/sing-box TUN routes on Windows).
+pub async fn bind_udp_to_local(local_ip: Ipv4Addr) -> io::Result<UdpSocket> {
+    bind_udp_to_local_port(local_ip, 0).await
 }
 
 /// Create an IPv4 TCP socket with large transfer buffers, pinned to `local_ip`'s physical NIC
@@ -299,6 +386,12 @@ mod tests {
     fn windows_iphlpapi_struct_sizes_match_sdk() {
         // Verify ABI struct layouts match <ipmib.h> / <ifmib.h> on Windows.
         imp::check_sdk_struct_sizes();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ip_addr_table_retry_recovers_from_insufficient_buffer() {
+        imp::test_ip_addr_table_retry();
     }
 
     #[tokio::test]

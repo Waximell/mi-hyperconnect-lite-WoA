@@ -116,6 +116,13 @@ pub enum Screen {
     SendFiles,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSubPage {
+    Main,
+    ClipboardSync,
+    LanPcTransfer,
+}
+
 impl Screen {
     pub fn window_height(self) -> f32 {
         match self {
@@ -165,6 +172,7 @@ pub fn clamped_window_size(desired: [f32; 2]) -> [f32; 2] {
 
 pub struct MiApp {
     screen: Screen,
+    settings_sub_page: SettingsSubPage,
     config: AppConfig,
     account: Option<AccountRecord>,
     avatar_tex: Option<TextureHandle>,
@@ -173,6 +181,8 @@ pub struct MiApp {
     show_qr_panel: bool,
     qr_status: String,
     session_status: String,
+    lan_pc_listening_port: Option<u16>,
+    lan_pc_advertising: bool,
     devices: Vec<DeviceEndpoint>,
     connected_peers: Vec<(std::net::Ipv4Addr, u16)>,
     send_queue: Vec<PathBuf>,
@@ -405,6 +415,7 @@ impl MiApp {
         let initial_ppp = cc.egui_ctx.pixels_per_point();
         let mut app = Self {
             screen: initial_screen,
+            settings_sub_page: SettingsSubPage::Main,
             config,
             account,
             avatar_tex: None,
@@ -413,6 +424,8 @@ impl MiApp {
             show_qr_panel: false,
             qr_status,
             session_status,
+            lan_pc_listening_port: None,
+            lan_pc_advertising: false,
             devices,
             connected_peers,
             send_queue: initial_send_files,
@@ -511,6 +524,7 @@ impl MiApp {
 
     fn navigate(&mut self, ctx: &egui::Context, next: Screen, hub_mode: bool) {
         self.screen = next;
+        self.settings_sub_page = SettingsSubPage::Main;
         self.feature_hub_mode = hub_mode;
         self.show_devices_modal = false;
         self.show_logs_modal = false;
@@ -811,6 +825,13 @@ impl MiApp {
                     self.transfer = t;
                 }
                 DaemonEvent::ClipboardToast { .. } => {}
+                DaemonEvent::LanPcStatus {
+                    listening_port,
+                    advertising,
+                } => {
+                    self.lan_pc_listening_port = listening_port;
+                    self.lan_pc_advertising = advertising;
+                }
                 DaemonEvent::Log(line) => {
                     self.logs.push_back(line);
                     while self.logs.len() > 120 {
@@ -1279,6 +1300,17 @@ impl MiApp {
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
+        match self.settings_sub_page {
+            SettingsSubPage::ClipboardSync => {
+                self.render_clipboard_subpage(ui, ctx, width);
+                return;
+            }
+            SettingsSubPage::LanPcTransfer => {
+                self.render_lan_pc_subpage(ui, ctx, width);
+                return;
+            }
+            SettingsSubPage::Main => {}
+        }
         if self.feature_hub_mode {
             // Compact account status chip matching step-2-settings.png
             let (chip_rect, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
@@ -1400,10 +1432,8 @@ impl MiApp {
         //   + 2 + 18 (update footer) = 111 logical points.
         let footer_reserve_h = 111.0_f32;
         // Cards content height: device-name 88 + 6 + receive-dir 108 + 6
-        //   + feature toggles 232 + 6 + system toggles 156 = 602.
-        // Capping at the content height keeps the footer right below the
-        // cards (no scrollbar, no gap) whenever the work area allows it.
-        let cards_h = 602.0_f32;
+        //   + feature rows (7 * 38 + 4 = 270) + 6 + system toggles 194 = 678.
+        let cards_h = 678.0_f32;
         let avail_h = (ui.available_height() - footer_reserve_h)
             .max(180.0)
             .min(cards_h);
@@ -1653,10 +1683,10 @@ impl MiApp {
 
                 ui.add_space(6.0);
 
-                // Card 2: 6 Feature toggles (includes High-Speed P2P toggle & Clipboard popup toggle)
+                // Card 2: Feature toggles + Secondary sub-page entries (Clipboard targeting & LAN PC transfer)
                 let row_h = 38.0_f32;
                 let (c2, _) =
-                    ui.allocate_exact_size(Vec2::new(width, row_h * 6.0 + 4.0), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(width, row_h * 7.0 + 4.0), Sense::hover());
                 ui.painter()
                     .rect_filled(c2, CornerRadius::same(16), CARD_BG);
                 ui.painter().rect_stroke(
@@ -1672,58 +1702,129 @@ impl MiApp {
                 let auto_accept_sub = "免确认弹窗，收到发送请求后直接接收";
                 #[cfg(not(target_os = "windows"))]
                 let auto_accept_sub = "Linux 暂不支持弹窗确认；关闭此项将拒收全部来文件";
-                let feat_rows: [(&str, &str, &mut bool, &str); 6] = [
-                    (
-                        "跨设备剪贴板同步",
-                        "文字、图片双向同步（实时生效）",
-                        &mut self.config.clipboard_sync_enabled,
-                        "tg_clip",
-                    ),
-                    (
-                        "显示剪贴板同步提示",
-                        "剪贴板收发时在右下角短暂弹出圆角提示",
-                        &mut self.config.show_clipboard_popup,
-                        "tg_clip_popup",
-                    ),
-                    (
-                        "自动接收来文件",
-                        auto_accept_sub,
-                        &mut self.config.auto_accept_incoming,
-                        "tg_auto_acc",
-                    ),
-                    (
-                        "高速传输（Wi-Fi 直连）",
-                        "默认优先局域网/热点；开启后大文件可切 P2P 提速",
-                        &mut self.config.high_speed_transfer,
-                        "tg_high_speed",
-                    ),
-                    (
-                        "显示传输进度悬浮窗",
-                        "收发文件时在右下角显示圆角进度卡片",
-                        &mut self.config.show_transfer_popup,
-                        "tg_popup",
-                    ),
-                    (
-                        "接收完成后打开目录",
-                        "单批接收完成自动弹出保存文件夹",
-                        &mut self.config.auto_open_folder_on_receive,
-                        "tg_open_dir",
-                    ),
-                ];
-                for (i, (title, sub, val, id)) in feat_rows.into_iter().enumerate() {
+
+                let row_rect = |i: usize| -> Rect {
                     let y = c2.top() + 2.0 + i as f32 * row_h;
-                    let r = Rect::from_min_size(Pos2::new(c2.left(), y), Vec2::new(width, row_h));
-                    if i > 0 {
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(r.left() + pad, r.top()),
-                                Pos2::new(r.right() - pad, r.top()),
-                            ],
-                            Stroke::new(1.0_f32, DIVIDER),
-                        );
-                    }
-                    dirty |= paint_toggle_row(ui, r, pad, title, sub, val, id);
+                    Rect::from_min_size(Pos2::new(c2.left(), y), Vec2::new(width, row_h))
+                };
+                for i in 1..7 {
+                    let r = row_rect(i);
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(r.left() + pad, r.top()),
+                            Pos2::new(r.right() - pad, r.top()),
+                        ],
+                        Stroke::new(1.0_f32, DIVIDER),
+                    );
                 }
+
+                // Row 0: 跨设备剪贴板同步
+                let r0 = row_rect(0);
+                dirty |= paint_toggle_row(
+                    ui,
+                    r0,
+                    pad,
+                    "跨设备剪贴板同步",
+                    "文字、图片双向同步（实时生效）",
+                    &mut self.config.clipboard_sync_enabled,
+                    "tg_clip",
+                );
+
+                // Row 1: 二级页面入口 — 剪贴板定向同步与提示
+                let r1 = row_rect(1);
+                let clip_badge = if !self.config.clipboard_sync_enabled {
+                    "已关闭".to_owned()
+                } else {
+                    match self.config.clipboard_sync_mode {
+                        mi_core::ClipboardSyncMode::All => "全部设备".to_owned(),
+                        mi_core::ClipboardSyncMode::AllowList => {
+                            format!("指定 {} 台", self.config.clipboard_target_peers.len())
+                        }
+                    }
+                };
+                if paint_nav_row(
+                    ui,
+                    r1,
+                    pad,
+                    "剪贴板定向同步与提示",
+                    "按设备白名单定向同步，并配置同步提示弹窗",
+                    &clip_badge,
+                    self.config.clipboard_sync_enabled
+                        && self.config.clipboard_sync_mode == mi_core::ClipboardSyncMode::AllowList,
+                    "nav_clip_sub",
+                ) {
+                    self.settings_sub_page = SettingsSubPage::ClipboardSync;
+                }
+
+                // Row 2: 自动接收来文件
+                let r2 = row_rect(2);
+                dirty |= paint_toggle_row(
+                    ui,
+                    r2,
+                    pad,
+                    "自动接收来文件",
+                    auto_accept_sub,
+                    &mut self.config.auto_accept_incoming,
+                    "tg_auto_acc",
+                );
+
+                // Row 3: 高速传输（Wi-Fi 直连）
+                let r3 = row_rect(3);
+                dirty |= paint_toggle_row(
+                    ui,
+                    r3,
+                    pad,
+                    "高速传输（Wi-Fi 直连）",
+                    "默认优先局域网/热点；开启后大文件可切 P2P 提速",
+                    &mut self.config.high_speed_transfer,
+                    "tg_high_speed",
+                );
+
+                // Row 4: 二级页面入口 — 局域网 PC 互传（实验性）
+                let r4 = row_rect(4);
+                let lan_pc_badge = if !self.config.lan_pc_transfer_enabled {
+                    "已关闭".to_owned()
+                } else if let Some(port) = self.lan_pc_listening_port {
+                    format!("端口 {port}")
+                } else {
+                    "已开启".to_owned()
+                };
+                if paint_nav_row(
+                    ui,
+                    r4,
+                    pad,
+                    "局域网 PC 互传（实验性）",
+                    "同账号双电脑局域网直传，默认关闭零风险",
+                    &lan_pc_badge,
+                    self.config.lan_pc_transfer_enabled,
+                    "nav_lan_pc_sub",
+                ) {
+                    self.settings_sub_page = SettingsSubPage::LanPcTransfer;
+                }
+
+                // Row 5: 显示传输进度悬浮窗
+                let r5 = row_rect(5);
+                dirty |= paint_toggle_row(
+                    ui,
+                    r5,
+                    pad,
+                    "显示传输进度悬浮窗",
+                    "收发文件时在右下角显示圆角进度卡片",
+                    &mut self.config.show_transfer_popup,
+                    "tg_popup",
+                );
+
+                // Row 6: 接收完成后打开目录
+                let r6 = row_rect(6);
+                dirty |= paint_toggle_row(
+                    ui,
+                    r6,
+                    pad,
+                    "接收完成后打开目录",
+                    "单批接收完成自动弹出保存文件夹",
+                    &mut self.config.auto_open_folder_on_receive,
+                    "tg_open_dir",
+                );
 
                 ui.add_space(6.0);
 
@@ -1860,6 +1961,512 @@ impl MiApp {
         }
         ui.add_space(2.0);
         self.render_check_update_footer(ui, ctx, width);
+    }
+
+    fn render_clipboard_subpage(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
+        if paint_subpage_header(ui, width, "剪贴板定向同步与提示", "sub_back_clip") {
+            self.settings_sub_page = SettingsSubPage::Main;
+            return;
+        }
+        ui.add_space(8.0);
+        let pad = 14.0_f32;
+        let row_h = 38.0_f32;
+        let mut dirty = false;
+
+        // Card 1: Base clipboard toggles
+        let (c1, _) = ui.allocate_exact_size(Vec2::new(width, row_h * 2.0 + 4.0), Sense::hover());
+        ui.painter()
+            .rect_filled(c1, CornerRadius::same(16), CARD_BG);
+        ui.painter().rect_stroke(
+            c1,
+            CornerRadius::same(16),
+            Stroke::new(1.0_f32, CARD_BORDER),
+            StrokeKind::Inside,
+        );
+        let r0 = Rect::from_min_size(
+            Pos2::new(c1.left(), c1.top() + 2.0),
+            Vec2::new(width, row_h),
+        );
+        dirty |= paint_toggle_row(
+            ui,
+            r0,
+            pad,
+            "跨设备剪贴板同步",
+            "文字、图片双向同步（实时生效）",
+            &mut self.config.clipboard_sync_enabled,
+            "sub_tg_clip",
+        );
+        let r1 = Rect::from_min_size(
+            Pos2::new(c1.left(), c1.top() + 2.0 + row_h),
+            Vec2::new(width, row_h),
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(r1.left() + pad, r1.top()),
+                Pos2::new(r1.right() - pad, r1.top()),
+            ],
+            Stroke::new(1.0_f32, DIVIDER),
+        );
+        dirty |= paint_toggle_row(
+            ui,
+            r1,
+            pad,
+            "显示剪贴板同步提示",
+            "剪贴板收发时在右下角短暂弹出圆角提示",
+            &mut self.config.show_clipboard_popup,
+            "sub_tg_clip_popup",
+        );
+
+        ui.add_space(8.0);
+
+        // Card 2: Sync mode segmented selector (All vs AllowList)
+        let (c2, _) = ui.allocate_exact_size(Vec2::new(width, 76.0), Sense::hover());
+        ui.painter()
+            .rect_filled(c2, CornerRadius::same(16), CARD_BG);
+        ui.painter().rect_stroke(
+            c2,
+            CornerRadius::same(16),
+            Stroke::new(1.0_f32, CARD_BORDER),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            Pos2::new(c2.left() + pad, c2.top() + 18.0),
+            Align2::LEFT_CENTER,
+            "同步范围",
+            FontId::proportional(13.0),
+            TEXT_PRIMARY,
+        );
+        ui.painter().text(
+            Pos2::new(c2.left() + pad, c2.top() + 34.0),
+            Align2::LEFT_CENTER,
+            match self.config.clipboard_sync_mode {
+                mi_core::ClipboardSyncMode::All => "默认同步到所有已连接的同账号设备",
+                mi_core::ClipboardSyncMode::AllowList => "仅与下方已勾选的设备双向同步剪贴板",
+            },
+            FontId::proportional(10.8),
+            TEXT_MUTED,
+        );
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(c2.left() + pad, c2.top() + 45.0),
+            Vec2::new(width - pad * 2.0, 24.0),
+        );
+        ui.painter()
+            .rect_filled(seg_rect, CornerRadius::same(12), STEP_TRACK_BG);
+        ui.painter().rect_stroke(
+            seg_rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0_f32, CARD_BORDER),
+            StrokeKind::Inside,
+        );
+        let half_w = seg_rect.width() / 2.0;
+        let opts = [
+            (mi_core::ClipboardSyncMode::All, "全部已连接设备"),
+            (mi_core::ClipboardSyncMode::AllowList, "仅指定设备（定向）"),
+        ];
+        for (idx, (mode, label)) in opts.into_iter().enumerate() {
+            let item = Rect::from_min_size(
+                Pos2::new(
+                    seg_rect.left() + idx as f32 * half_w + 2.0,
+                    seg_rect.top() + 2.0,
+                ),
+                Vec2::new(half_w - 4.0, seg_rect.height() - 4.0),
+            );
+            let active = self.config.clipboard_sync_mode == mode;
+            let resp = ui
+                .interact(item, ui.id().with(("clip_mode_seg", idx)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if active {
+                ui.painter().rect_filled(item, CornerRadius::same(10), BLUE);
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(item, CornerRadius::same(10), BTN_SOFT_HOVER);
+            }
+            ui.painter().text(
+                item.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(11.5),
+                if active {
+                    Color32::WHITE
+                } else {
+                    TEXT_SECONDARY
+                },
+            );
+            if resp.clicked() && !active {
+                self.config.clipboard_sync_mode = mode;
+                dirty = true;
+            }
+        }
+
+        ui.add_space(8.0);
+
+        // Card 3: Target device allow-list
+        let list_max_h = (ui.available_height() - 56.0).max(180.0);
+        let (c3, _) = ui.allocate_exact_size(Vec2::new(width, list_max_h), Sense::hover());
+        ui.painter()
+            .rect_filled(c3, CornerRadius::same(16), CARD_BG);
+        ui.painter().rect_stroke(
+            c3,
+            CornerRadius::same(16),
+            Stroke::new(1.0_f32, CARD_BORDER),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            Pos2::new(c3.left() + pad, c3.top() + 18.0),
+            Align2::LEFT_CENTER,
+            format!(
+                "定向同步设备列表（已选 {} 台）",
+                self.config.clipboard_target_peers.len()
+            ),
+            FontId::proportional(13.0),
+            TEXT_PRIMARY,
+        );
+
+        // Quick actions: 全选在线 / 清空
+        let clear_rect = Rect::from_min_size(
+            Pos2::new(c3.right() - pad - 44.0, c3.top() + 7.0),
+            Vec2::new(44.0, 22.0),
+        );
+        if paint_preset_button(ui, clear_rect, "清空", "clip_clear_all").clicked()
+            && !self.config.clipboard_target_peers.is_empty()
+        {
+            self.config.clipboard_target_peers.clear();
+            dirty = true;
+        }
+        let all_rect = Rect::from_min_size(
+            Pos2::new(clear_rect.left() - 70.0, c3.top() + 7.0),
+            Vec2::new(64.0, 22.0),
+        );
+        if paint_preset_button(ui, all_rect, "全选在线", "clip_sel_all").clicked() {
+            for ep in &self.devices {
+                let key = mi_core::config::clipboard_peer_target_key(&ep.instance, &ep.name);
+                if !self
+                    .config
+                    .clipboard_target_peers
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&key))
+                {
+                    self.config.clipboard_target_peers.push(key);
+                    dirty = true;
+                }
+            }
+        }
+
+        // Build unified list: discovered devices + offline remembered entries
+        let mut entries: Vec<(String, String, u32, bool, bool)> = Vec::new();
+        for ep in &self.devices {
+            let key = mi_core::config::clipboard_peer_target_key(&ep.instance, &ep.name);
+            let online = self.connected_peers.contains(&(ep.ip, ep.port));
+            let selected =
+                self.config.clipboard_target_peers.iter().any(|e| {
+                    e.eq_ignore_ascii_case(&key) || e.eq_ignore_ascii_case(ep.name.trim())
+                });
+            entries.push((key, ep.name.clone(), ep.device_type, online, selected));
+        }
+        for saved in &self.config.clipboard_target_peers {
+            let s = saved.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if !entries
+                .iter()
+                .any(|(k, n, _, _, _)| k.eq_ignore_ascii_case(s) || n.eq_ignore_ascii_case(s))
+            {
+                entries.push((s.to_owned(), format!("{s}（离线）"), 1, false, true));
+            }
+        }
+
+        let scroll_rect = Rect::from_min_max(
+            Pos2::new(c3.left() + 6.0, c3.top() + 36.0),
+            Pos2::new(c3.right() - 6.0, c3.bottom() - 8.0),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(scroll_rect));
+        egui::ScrollArea::vertical()
+            .id_salt("clip_target_devices_scroll")
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                if entries.is_empty() {
+                    ui.add_space(28.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(scroll_rect.width(), 44.0),
+                        Layout::top_down(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("暂未发现局域网设备")
+                                    .size(12.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.label(
+                                RichText::new("设备连接后将自动出现在此列表供勾选")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        },
+                    );
+                } else {
+                    for (idx, (key, name, dev_type, online, selected)) in
+                        entries.into_iter().enumerate()
+                    {
+                        let row_w = scroll_rect.width() - 8.0;
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(row_w, 40.0), Sense::hover());
+                        if idx > 0 {
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(r.left() + 8.0, r.top()),
+                                    Pos2::new(r.right() - 8.0, r.top()),
+                                ],
+                                Stroke::new(1.0_f32, DIVIDER),
+                            );
+                        }
+                        let resp = ui
+                            .interact(r, ui.id().with(("clip_dev_row", idx)), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.hovered() {
+                            ui.painter().rect_filled(
+                                r.shrink(2.0),
+                                CornerRadius::same(8),
+                                STEP_TRACK_BG,
+                            );
+                        }
+                        // Device icon
+                        draw_device_glyph(
+                            ui,
+                            Pos2::new(r.left() + 20.0, r.center().y),
+                            dev_type,
+                            if online { GREEN_TEXT } else { TEXT_MUTED },
+                            0.85,
+                        );
+                        // Name & status
+                        ui.painter().text(
+                            Pos2::new(r.left() + 38.0, r.center().y - 6.0),
+                            Align2::LEFT_CENTER,
+                            &name,
+                            FontId::proportional(12.5),
+                            TEXT_PRIMARY,
+                        );
+                        ui.painter().text(
+                            Pos2::new(r.left() + 38.0, r.center().y + 9.0),
+                            Align2::LEFT_CENTER,
+                            if online {
+                                "● 已连接"
+                            } else {
+                                "• 未连接"
+                            },
+                            FontId::proportional(10.5),
+                            if online { GREEN_TEXT } else { TEXT_MUTED },
+                        );
+                        // Right checkbox pill
+                        let cb_rect = Rect::from_center_size(
+                            Pos2::new(r.right() - 18.0, r.center().y),
+                            Vec2::new(18.0, 18.0),
+                        );
+                        ui.painter().rect_filled(
+                            cb_rect,
+                            CornerRadius::same(5),
+                            if selected { BLUE } else { Color32::WHITE },
+                        );
+                        ui.painter().rect_stroke(
+                            cb_rect,
+                            CornerRadius::same(5),
+                            Stroke::new(1.2_f32, if selected { BLUE } else { OUTER_BORDER }),
+                            StrokeKind::Inside,
+                        );
+                        if selected {
+                            let ck = Stroke::new(2.0_f32, Color32::WHITE);
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(cb_rect.left() + 4.0, cb_rect.center().y),
+                                    Pos2::new(cb_rect.center().x - 1.0, cb_rect.bottom() - 4.5),
+                                ],
+                                ck,
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(cb_rect.center().x - 1.0, cb_rect.bottom() - 4.5),
+                                    Pos2::new(cb_rect.right() - 3.5, cb_rect.top() + 4.5),
+                                ],
+                                ck,
+                            );
+                        }
+                        if resp.clicked() {
+                            if selected {
+                                self.config.clipboard_target_peers.retain(|e| {
+                                    !e.eq_ignore_ascii_case(&key)
+                                        && !e.eq_ignore_ascii_case(name.trim())
+                                });
+                            } else {
+                                self.config.clipboard_target_peers.push(key);
+                            }
+                            if self.config.clipboard_sync_mode
+                                != mi_core::ClipboardSyncMode::AllowList
+                            {
+                                self.config.clipboard_sync_mode =
+                                    mi_core::ClipboardSyncMode::AllowList;
+                            }
+                            dirty = true;
+                        }
+                    }
+                }
+            });
+
+        if dirty {
+            self.save_config(ctx);
+        }
+        ui.add_space(6.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, 16.0),
+            Layout::top_down(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new("定向同步修改实时生效，未勾选设备不会收发任何剪贴板内容")
+                        .size(10.8)
+                        .color(TEXT_MUTED),
+                );
+            },
+        );
+    }
+
+    fn render_lan_pc_subpage(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
+        if paint_subpage_header(ui, width, "局域网 PC 互传（实验性）", "sub_back_lan_pc")
+        {
+            self.settings_sub_page = SettingsSubPage::Main;
+            return;
+        }
+        ui.add_space(8.0);
+        let pad = 14.0_f32;
+        let mut dirty = false;
+
+        // Card 1: Master toggle
+        let (c1, _) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::hover());
+        ui.painter()
+            .rect_filled(c1, CornerRadius::same(16), CARD_BG);
+        ui.painter().rect_stroke(
+            c1,
+            CornerRadius::same(16),
+            Stroke::new(1.0_f32, CARD_BORDER),
+            StrokeKind::Inside,
+        );
+        dirty |= paint_toggle_row(
+            ui,
+            c1,
+            pad,
+            "启用局域网 PC 互传",
+            "关闭时零端口监听、零 mDNS 广播，对手机互传零影响",
+            &mut self.config.lan_pc_transfer_enabled,
+            "sub_tg_lan_pc",
+        );
+
+        ui.add_space(8.0);
+
+        // Card 2: Live runtime status
+        let (c2, _) = ui.allocate_exact_size(Vec2::new(width, 114.0), Sense::hover());
+        ui.painter()
+            .rect_filled(c2, CornerRadius::same(16), CARD_BG);
+        ui.painter().rect_stroke(
+            c2,
+            CornerRadius::same(16),
+            Stroke::new(1.0_f32, CARD_BORDER),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            Pos2::new(c2.left() + pad, c2.top() + 18.0),
+            Align2::LEFT_CENTER,
+            "当前运行状态",
+            FontId::proportional(13.0),
+            TEXT_PRIMARY,
+        );
+        let listen_val = if !self.config.lan_pc_transfer_enabled {
+            ("未启用（零监听）".to_owned(), TEXT_MUTED)
+        } else if let Some(port) = self.lan_pc_listening_port {
+            (format!("● 监听中 · UDP 端口 {port}"), GREEN_TEXT)
+        } else if self.account.is_none() {
+            ("等待登录小米账号后启动".to_owned(), AMBER)
+        } else {
+            ("正在启动入站监听…".to_owned(), BLUE_LINK)
+        };
+        let mdns_val = if self.lan_pc_advertising {
+            (
+                "● 已广播（关闭或退出自动发 Goodbye）".to_owned(),
+                GREEN_TEXT,
+            )
+        } else {
+            ("已暂停".to_owned(), TEXT_MUTED)
+        };
+        let pc_count = self
+            .devices
+            .iter()
+            .filter(|d| mi_core::config::is_pc_device_type(d.device_type))
+            .count();
+        let status_rows = [
+            ("入站 UDP 监听", listen_val.0, listen_val.1),
+            ("mDNS 服务广播", mdns_val.0, mdns_val.1),
+            (
+                "已发现同账号 PC",
+                format!("{pc_count} 台"),
+                if pc_count > 0 {
+                    GREEN_TEXT
+                } else {
+                    TEXT_SECONDARY
+                },
+            ),
+        ];
+        for (i, (k, v, vc)) in status_rows.into_iter().enumerate() {
+            let y = c2.top() + 44.0 + i as f32 * 24.0;
+            ui.painter().text(
+                Pos2::new(c2.left() + pad, y),
+                Align2::LEFT_CENTER,
+                k,
+                FontId::proportional(11.8),
+                TEXT_SECONDARY,
+            );
+            ui.painter().text(
+                Pos2::new(c2.right() - pad, y),
+                Align2::RIGHT_CENTER,
+                v,
+                FontId::proportional(11.8),
+                vc,
+            );
+        }
+
+        ui.add_space(8.0);
+
+        // Card 3: Safety & mechanism notes
+        let (c3, _) = ui.allocate_exact_size(Vec2::new(width, 136.0), Sense::hover());
+        ui.painter()
+            .rect_filled(c3, CornerRadius::same(16), CARD_BG);
+        ui.painter().rect_stroke(
+            c3,
+            CornerRadius::same(16),
+            Stroke::new(1.0_f32, CARD_BORDER),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            Pos2::new(c3.left() + pad, c3.top() + 18.0),
+            Align2::LEFT_CENTER,
+            "安全边界与使用说明",
+            FontId::proportional(13.0),
+            TEXT_PRIMARY,
+        );
+        let notes = [
+            "1. 两台电脑需登录同一小米账号并处于同一局域网，且均开启此开关。",
+            "2. 采用动态 UDP 端口与 Lyra 同账号双向证书认证，拒绝公网来源。",
+            "3. 自动按设备 ID 决定连接发起方避免双连冲突，且跳过 Wi-Fi 直连",
+            "   切网流程，避免双 Windows 电脑抢连 P2P 导致断网。",
+            "4. 关闭开关或退出程序会立即释放端口并发送 RFC 6762 Goodbye。",
+        ];
+        for (i, line) in notes.into_iter().enumerate() {
+            ui.painter().text(
+                Pos2::new(c3.left() + pad, c3.top() + 42.0 + i as f32 * 18.0),
+                Align2::LEFT_CENTER,
+                line,
+                FontId::proportional(11.0),
+                TEXT_SECONDARY,
+            );
+        }
+
+        if dirty {
+            self.save_config(ctx);
+        }
     }
 
     fn render_launch(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
@@ -2518,8 +3125,8 @@ impl MiApp {
             } else {
                 inner_w
             };
-            let cell_w = (scroll_inner_w / cols as f32).min(126.0);
-            let row_h = 104.0_f32;
+            let cell_w = (scroll_inner_w / cols as f32).min(134.0);
+            let row_h = 118.0_f32;
             let rows = devices.len().div_ceil(cols);
             let grid_h = rows as f32 * row_h;
             let top_pad = if rows == 1 {
@@ -2603,18 +3210,30 @@ impl MiApp {
                                 },
                             );
 
-                            // Clean centered device label below orb
+                            // Clean centered 2-line device label below orb
+                            let label_color = if resp.hovered() && can_send {
+                                BLUE_HOVER
+                            } else {
+                                TEXT_PRIMARY
+                            };
+                            let (line1, line2) = wrap_orb_name_two_lines(&ep.name, 16);
+                            let label_y = orb_center.y + orb_r + 14.0;
                             ui.painter().text(
-                                Pos2::new(cell_rect.center().x, orb_center.y + orb_r + 16.0),
+                                Pos2::new(cell_rect.center().x, label_y),
                                 Align2::CENTER_CENTER,
-                                ellipsize_orb_name(&ep.name, 11),
-                                FontId::proportional(12.0),
-                                if resp.hovered() && can_send {
-                                    BLUE_HOVER
-                                } else {
-                                    TEXT_PRIMARY
-                                },
+                                line1,
+                                FontId::proportional(11.5),
+                                label_color,
                             );
+                            if let Some(l2) = line2 {
+                                ui.painter().text(
+                                    Pos2::new(cell_rect.center().x, label_y + 16.0),
+                                    Align2::CENTER_CENTER,
+                                    l2,
+                                    FontId::proportional(11.5),
+                                    label_color,
+                                );
+                            }
                             if resp.clicked() && can_send {
                                 if let Some(d) = &self.daemon {
                                     // Snapshot exactly what this send carries;
@@ -3422,7 +4041,13 @@ pub fn load_update_payload(path: &std::path::Path) -> Option<ReleaseInfo> {
     let bytes = std::fs::read(&canonical).ok();
     let _ = std::fs::remove_file(&canonical);
     let raw = bytes?;
-    serde_json::from_slice(&raw).ok()
+    let mut info: ReleaseInfo = serde_json::from_slice(&raw).ok()?;
+    // Re-validate `html_url` on payload load so a tampered local JSON file
+    // cannot open an arbitrary URL or local path (X2-2).
+    if !updater::is_safe_release_html_url(&info.html_url) {
+        info.html_url = updater::GITHUB_RELEASES_PAGE.to_owned();
+    }
+    Some(info)
 }
 
 /// Sets the download-done signal on drop, so every download-thread exit path
@@ -4327,9 +4952,15 @@ impl eframe::App for MiApp {
             if check_send_awaiting_timeout(
                 &mut self.send_awaiting_result,
                 &mut self.send_awaiting_since,
-                &mut self.send_result_overlay,
                 now,
             ) {
+                self.logs
+                    .push_back("后台仍在准备文件或等待手机确认，请稍候…".into());
+                if let Some(t) = self.transfer.as_mut()
+                    && !t.done
+                {
+                    t.status = "后台仍在准备或等待设备确认…".into();
+                }
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
             } else if let Some(since) = self.send_awaiting_since {
                 let rem =
@@ -4561,6 +5192,86 @@ fn paint_tray_mode_row(ui: &mut egui::Ui, row: Rect, pad: f32, mode: &mut TrayOp
         },
     );
     changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_nav_row(
+    ui: &mut egui::Ui,
+    row: Rect,
+    pad: f32,
+    title: &str,
+    sub: &str,
+    badge: &str,
+    highlight: bool,
+    id: &str,
+) -> bool {
+    let resp = ui
+        .interact(row, ui.id().with(id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(row.shrink(2.0), CornerRadius::same(10), STEP_TRACK_BG);
+    }
+    ui.painter().text(
+        Pos2::new(row.left() + pad, row.center().y - 7.5),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(13.0),
+        TEXT_PRIMARY,
+    );
+    ui.painter().text(
+        Pos2::new(row.left() + pad, row.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        sub,
+        FontId::proportional(11.0),
+        TEXT_MUTED,
+    );
+    ui.painter().text(
+        Pos2::new(row.right() - pad, row.center().y),
+        Align2::RIGHT_CENTER,
+        format!("{badge} ›"),
+        FontId::proportional(11.8),
+        if highlight { BLUE_LINK } else { TEXT_SECONDARY },
+    );
+    resp.clicked()
+}
+
+fn paint_subpage_header(ui: &mut egui::Ui, width: f32, title: &str, back_id: &str) -> bool {
+    let (hdr, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
+    ui.painter()
+        .rect_filled(hdr, CornerRadius::same(10), CARD_BG);
+    ui.painter().rect_stroke(
+        hdr,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, CARD_BORDER),
+        StrokeKind::Inside,
+    );
+    let back_rect = Rect::from_min_size(
+        Pos2::new(hdr.left() + 6.0, hdr.top() + 5.0),
+        Vec2::new(66.0, 26.0),
+    );
+    let back_resp = ui
+        .interact(back_rect, ui.id().with(back_id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if back_resp.hovered() {
+        ui.painter()
+            .rect_filled(back_rect, CornerRadius::same(7), BTN_SOFT_HOVER);
+    }
+    ui.painter().text(
+        back_rect.center(),
+        Align2::CENTER_CENTER,
+        "← 返回",
+        FontId::proportional(12.2),
+        BLUE_LINK,
+    );
+    ui.painter().text(
+        hdr.center(),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::proportional(13.2),
+        TEXT_PRIMARY,
+    );
+    back_resp.clicked()
 }
 
 fn paint_toggle_row(
@@ -4826,13 +5537,66 @@ fn draw_device_glyph(ui: &egui::Ui, c: Pos2, device_type: u32, fg: Color32, scal
     }
 }
 
-fn ellipsize_orb_name(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        return s.to_string();
+fn char_display_units(ch: char) -> usize {
+    if ch.is_ascii() { 1 } else { 2 }
+}
+
+/// Wraps a device orb label into up to two centered lines using half-width display units
+/// (ASCII = 1, CJK/wide = 2), adding an ellipsis only when the name exceeds two lines.
+fn wrap_orb_name_two_lines(s: &str, max_units_per_line: usize) -> (String, Option<String>) {
+    let trimmed = s.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut line1 = String::new();
+    let mut units1 = 0usize;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let w = char_display_units(chars[idx]);
+        if units1 + w > max_units_per_line && !line1.is_empty() {
+            break;
+        }
+        line1.push(chars[idx]);
+        units1 += w;
+        idx += 1;
     }
-    let head: String = chars[..max_chars.saturating_sub(1)].iter().collect();
-    format!("{head}…")
+    if idx < chars.len()
+        && chars[idx].is_ascii_alphanumeric()
+        && let Some(prev_space) = (0..idx).rev().find(|&i| chars[i].is_whitespace())
+        && prev_space > 0
+        && idx - prev_space <= 6
+    {
+        idx = prev_space;
+        line1 = chars[..idx].iter().collect();
+    }
+    let line1 = line1.trim_end().to_owned();
+    if idx >= chars.len() {
+        return (line1, None);
+    }
+    // Skip leading whitespace on the second line for cleaner centering.
+    while idx < chars.len() && chars[idx].is_whitespace() {
+        idx += 1;
+    }
+    if idx >= chars.len() {
+        return (line1, None);
+    }
+    let rest = &chars[idx..];
+    let rest_units: usize = rest.iter().map(|&c| char_display_units(c)).sum();
+    if rest_units <= max_units_per_line {
+        let line2: String = rest.iter().collect();
+        return (line1, Some(line2));
+    }
+    let budget = max_units_per_line.saturating_sub(2);
+    let mut line2 = String::new();
+    let mut units2 = 0usize;
+    for &ch in rest {
+        let w = char_display_units(ch);
+        if units2 + w > budget && !line2.is_empty() {
+            break;
+        }
+        line2.push(ch);
+        units2 += w;
+    }
+    line2.push('…');
+    (line1, Some(line2))
 }
 
 #[allow(dead_code)]
@@ -5251,22 +6015,16 @@ fn handle_send_channel_disconnected(
 fn check_send_awaiting_timeout(
     send_awaiting_result: &mut bool,
     send_awaiting_since: &mut Option<std::time::Instant>,
-    send_result_overlay: &mut Option<(bool, String, std::time::Instant)>,
     now: std::time::Instant,
 ) -> bool {
     if *send_awaiting_result
         && send_awaiting_since
             .is_some_and(|since| now.saturating_duration_since(since) >= SEND_AWAITING_TIMEOUT)
     {
-        // Do NOT falsely report failure or drop `send_awaiting_result` (H-06):
+        // Do NOT falsely report failure or fake success (H-06 / M-15):
         // large file hashing or slow peer confirmation may still succeed in
-        // daemon. Surface a non-terminal status and push the next reminder.
+        // daemon. Push the next reminder window without raising a terminal overlay.
         *send_awaiting_since = Some(now);
-        *send_result_overlay = Some((
-            true,
-            "后台仍在准备或等待设备确认…".into(),
-            now + std::time::Duration::from_secs(2),
-        ));
         true
     } else {
         false
@@ -5504,21 +6262,19 @@ mod tests {
         assert!(!check_send_awaiting_timeout(
             &mut awaiting,
             &mut since,
-            &mut overlay,
             t0 + std::time::Duration::from_secs(59),
         ));
         assert!(awaiting);
         assert!(check_send_awaiting_timeout(
             &mut awaiting,
             &mut since,
-            &mut overlay,
             t0 + SEND_AWAITING_TIMEOUT,
         ));
-        // H-06: 60s timeout surfaces a non-terminal status without falsely
-        // failing or clearing `send_awaiting_result`.
+        // H-06 / M-15: 60s timeout pushes the reminder window without falsely
+        // reporting failure OR fake success (`overlay` stays `None`).
         assert!(awaiting);
         assert_eq!(since, Some(t0 + SEND_AWAITING_TIMEOUT));
-        assert!(matches!(overlay, Some((true, _, _))));
+        assert!(overlay.is_none());
         assert_eq!(queue.len(), 1);
 
         awaiting = true;
@@ -5738,5 +6494,23 @@ malformed-line
             resolve_device_name_ime_state(composing, &[]),
             (false, false)
         );
+    }
+
+    #[test]
+    fn wrap_orb_name_two_lines_splits_long_cjk_and_ascii_cleanly() {
+        assert_eq!(
+            wrap_orb_name_two_lines("Xiaomi 14", 16),
+            ("Xiaomi 14".into(), None)
+        );
+        let (l1, l2) = wrap_orb_name_two_lines("今川金的Xiaomi 17 Pro", 16);
+        assert_eq!(l1, "今川金的Xiaomi");
+        assert_eq!(l2.as_deref(), Some("17 Pro"));
+
+        let (p1, p2) = wrap_orb_name_two_lines("皎月云间梦的平板7S Pro", 16);
+        assert_eq!(p1, "皎月云间梦的平板");
+        assert_eq!(p2.as_deref(), Some("7S Pro"));
+
+        let (_, overflow) = wrap_orb_name_two_lines("这是一台非常非常非常非常长的设备名称测试", 16);
+        assert!(overflow.unwrap().ends_with('…'));
     }
 }

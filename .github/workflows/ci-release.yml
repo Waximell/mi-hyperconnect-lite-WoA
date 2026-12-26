@@ -152,7 +152,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force "dist/${{ matrix.artifact }}" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}", LICENSE, THIRD_PARTY_NOTICES.md "dist/${{ matrix.artifact }}/"
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}", LICENSE, THIRD_PARTY_NOTICES.md, CHANGELOG.md, README.md "dist/${{ matrix.artifact }}/"
           # Launcher / firewall / uninstall scripts, shared with scripts/package-release.ps1.
           Get-ChildItem -LiteralPath "scripts/windows-dist" -Force | Copy-Item -Destination "dist/${{ matrix.artifact }}" -Recurse -Force
           Compress-Archive -Path "dist/${{ matrix.artifact }}/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
@@ -163,6 +163,8 @@ jobs:
               "mi-hyperconnect.exe",
               "LICENSE",
               "THIRD_PARTY_NOTICES.md",
+              "CHANGELOG.md",
+              "README.md",
               "启动小米互联轻量版.bat",
               "启动纯后台服务.bat",
               "发送文件.bat",

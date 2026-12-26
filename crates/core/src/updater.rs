@@ -228,7 +228,7 @@ pub fn apply_source_url(raw_github_url: &str, source: UpdateSource) -> Result<St
 
 /// Strictly validate a GitHub Releases HTML URL before exposing it to the UI
 /// "浏览器打开" button, rejecting traversal segments and credentials (N-02).
-fn is_safe_release_html_url(raw: &str) -> bool {
+pub fn is_safe_release_html_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
@@ -264,13 +264,14 @@ fn parse_release_json(bytes: &[u8], preferred_asset: &str) -> Result<Option<Rele
         .filter(|u| is_safe_release_html_url(u))
         .unwrap_or_else(|| GITHUB_RELEASES_PAGE.to_owned());
 
+    let expected_download_prefix = format!("{ALLOWED_DOWNLOAD_PREFIX}{tag}/");
     let asset = dto
         .assets
         .iter()
         .find(|a| {
             a.name == preferred_asset
                 && is_safe_asset_filename(&a.name)
-                && a.browser_download_url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
+                && a.browser_download_url == format!("{expected_download_prefix}{}", a.name)
         })
         .map(|a| ReleaseAsset {
             name: a.name.clone(),
@@ -283,7 +284,7 @@ fn parse_release_json(bytes: &[u8], preferred_asset: &str) -> Result<Option<Rele
         .iter()
         .find(|a| {
             a.name == "SHA256SUMS.txt"
-                && a.browser_download_url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
+                && a.browser_download_url == format!("{expected_download_prefix}SHA256SUMS.txt")
         })
         .map(|a| a.browser_download_url.clone());
 
@@ -868,7 +869,11 @@ try {
 }
 "#;
     let extract_script = stage_dir.join("extract.ps1");
-    std::fs::write(&extract_script, ps_extract.as_bytes()).context("写入解压脚本失败")?;
+    // UTF-8 BOM for consistent PowerShell 5.1 script decoding alongside apply.ps1 (L-04).
+    let mut extract_bytes = Vec::with_capacity(ps_extract.len() + 3);
+    extract_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    extract_bytes.extend_from_slice(ps_extract.as_bytes());
+    std::fs::write(&extract_script, extract_bytes).context("写入解压脚本失败")?;
     let out = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
@@ -946,7 +951,27 @@ function Get-TargetProcesses {
 
 function Stop-TargetProcesses {
     foreach ($proc in @(Get-TargetProcesses)) {
-        Write-ApplyLog "Stopping PID $($proc.Id) ($($proc.Path))"
+        # Re-verify PID identity (path and start time) immediately before Stop-Process
+        # to eliminate PID-reuse TOCTOU across update and rollback paths (M-01).
+        $live = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
+        if (-not $live) { continue }
+        $livePath = $null
+        try { $livePath = $live.Path } catch { }
+        if ($livePath -ne $TargetExe) {
+            Write-ApplyLog "Skipping PID $($proc.Id): path changed before stop ($livePath)"
+            continue
+        }
+        $sameStart = $true
+        try {
+            if ($proc.StartTime -and $live.StartTime -and ($live.StartTime -ne $proc.StartTime)) {
+                $sameStart = $false
+            }
+        } catch { }
+        if (-not $sameStart) {
+            Write-ApplyLog "Skipping PID $($proc.Id): StartTime changed before stop"
+            continue
+        }
+        Write-ApplyLog "Stopping PID $($proc.Id) ($livePath)"
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     }
 }

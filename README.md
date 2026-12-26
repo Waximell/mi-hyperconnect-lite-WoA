@@ -24,7 +24,7 @@
   <img alt="Peak Speed 50-60 MB/s" src="https://img.shields.io/badge/Peak%20Speed-50--60%20MB%2Fs-F59E0B">
   <img alt="Daemon RAM 22.2MB (v2.2.2)" src="https://img.shields.io/badge/RAM-~22.2%20MB%20(Private%20~3.8%20MB)-16A34A">
   <img alt="No Official Binaries or OpenSSL" src="https://img.shields.io/badge/Binaries-Zero%20Official%20%7C%20No%20OpenSSL-2563EB">
-  <img alt="Release v2.4.4" src="https://img.shields.io/badge/Release-v2.4.4-6366F1">
+  <img alt="Release v2.4.5" src="https://img.shields.io/badge/Release-v2.4.5-6366F1">
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-0EA5E9">
 </p>
 
@@ -39,7 +39,7 @@
 > - **与旧版 `v1.4.x` 的明确边界**：旧版 `v1.4.x` 是基于官方 `MiPcContinuity.exe`（约 1 GB 安装体）的轻量外壳；自 `v2.0.0` 起已用 **Rust 原生协议栈** 重写（零官方闭源依赖，仅内置 `skywind3000/kcp` 单文件 C 实现 `ikcp.c`），**完全脱离原版独立运行**。若电脑仍安装原版小米互联，建议先停用/卸载原版，避免双服务端口与会话冲突。
 > - **官方来源与签名说明（杀毒软件误报说明）**：本项目仅通过 [GitHub Releases](https://github.com/Aurum807/mi-hyperconnect-lite/releases) 发布，无任何第三方下载站。因暂未购买商业代码签名证书，且应用内自动更新会调用临时脚本完成旧进程退出与覆盖重启，部分杀毒软件（如 **卡巴斯基**、Windows Defender 等）可能对新版本产生**启发式误报**或提示 SmartScreen。处理建议：先核对 Release 附带的 **`SHA256SUMS.txt`** 确认文件完整未被篡改；右键 `.zip` 属性勾选「解除锁定」后再解压，或将程序目录加入杀毒软件信任/排除列表；若应用内更新被拦截，可手动从 Releases 下载压缩包校验后覆盖。也可将误报文件提交至 [Kaspersky OpenTIP](https://opentip.kaspersky.com/) 反馈，或从源码本机编译。
 > - **隐私与最小权限**：账号凭证、设备私钥与配置保存在本机私有目录（`%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\`）。私有**文件**写入（`write_private_file_sync` / `open_private_append_file`）在 Windows 上会为该文件句柄设置受保护 DACL（`D:P(A;;FA;;;SY)(A;;FA;;;{sid})`，若设置失败会记录告警并继续），并拒绝符号链接/重解析点；Windows 下**目录**创建仅校验非重解析点，未单独对目录本身设置受保护 DACL（Linux/Unix 下目录为 `0700` 并校验属主与权限位，私有文件为 `0600`，支持架构上的追加文件附加 `O_NOFOLLOW | O_CLOEXEC`）。接收落盘的文件在 NTFS 分区自动写入 `Zone.Identifier`（Mark-of-the-Web，`ZoneId=3`）以保留 SmartScreen 提示。mDNS 发现会过滤虚拟/TUN/VPN/PPP/`198.18.0.0/15`/`192.168.49.0/24` 接口，仅绑定可用局域网 IPv4 接口；出站 LAN UDP/KCP 与 MiExpress TCP 绑定本机物理网卡 IPv4（Windows 附加 `IP_UNICAST_IF`）。**入站 MiExpress TCP** 监听 `0.0.0.0:0` 临时端口，但在 `accept` 层严格限制来源仅允许当前会话已认证对端 IPv4、本机地址/可用局域网接口（兼容 Clash/Mihomo 等本地透明代理）与 `198.18.0.0/15` fake-IP 代理来源，且每个分块仍经临时密钥 `AES-128-GCM` 认证加密。
-> - **发现与握手隐私提示**：局域网 mDNS 发现（`_lyra-mdns._udp.local.`，`AppData`）会浏览并解析对端广播的设备名、KCP 端口与设备类型，并同步在可用局域网 IPv4 接口注册本机服务（携带设备名、设备类型与端口，不携带 `uid_feature`；在退出登录、修改设备名或优雅退出时主动发送 RFC 6762 `Goodbye (TTL=0)` 注销包，并过滤本机回环实例避免自发现）；在建立连接后的 `PhysicalSync` 握手中，Lyra 协议会携带 `account_id`（`uid` 的大写 SHA-256 十六进制摘要）前 4 个 ASCII 十六进制字符（16 位）作为账号匹配特征。同局域网设备若发起连接或嗅探，可能获知公开设备证书或对该短前缀做离线比对，因此建议仅在可信的专用局域网（Private Network）中使用。诊断反馈报告的自动脱敏（用户名、常见令牌、局域网 IP、IPv6、MAC、邮箱等）为尽力而为，公开分享前请人工复核。
+> - **发现与握手隐私提示**：局域网 mDNS 发现（`_lyra-mdns._udp.local.`，`AppData`）仅浏览并解析对端广播的设备名、KCP 端口与设备类型（不对外广播未监听端口，也不解析或携带 `uid_feature`）；但在建立连接后的 `PhysicalSync` 握手中，Lyra 协议会携带 `account_id`（`uid` 的大写 SHA-256 十六进制摘要）前 4 个 ASCII 十六进制字符（16 位）作为账号匹配特征。同局域网设备若发起连接或嗅探，可能获知公开设备证书或对该短前缀做离线比对，因此建议仅在可信的专用局域网（Private Network）中使用。诊断反馈报告的自动脱敏（用户名、常见令牌、局域网 IP、IPv6、MAC、邮箱等）为尽力而为，公开分享前请人工复核。
 
 > [!IMPORTANT]
 > 本项目底层协议与 framing 定义基于 MIT 开源项目 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 与 `skywind3000/kcp`（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
@@ -83,7 +83,7 @@
 - **多设备同时在线 & 彻底脱离原版（v2.2.2 实测 ~22.2 MB 内存 / 专用 ~3.8 MB）**：后台采用多设备并行会话池，手机、平板等多台小米设备可同时建立 Lyra 会话并同时看到电脑；关闭设置/发送窗口后 GPU 与字体内存立即归零，空载平均 CPU 低至 **0.00%–0.31%**。
 - **开代理 / TUN 也能走物理网卡直连**：通过 Windows `GetIpAddrTable` / `GetIfEntry` 过滤 TUN/PPP/虚拟网卡（即使被重命名），并在全部 LAN UDP/KCP 与 MiExpress TCP 出站套接字上设置 `IP_UNICAST_IF`，让局域网互传流量绕过 Clash / Mihomo / sing-box 等代理或 TUN 路由直连物理网卡，无需关闭系统代理。
 - **双模式浅色「发送文件」窗口 + 球状设备排列 + 资源管理器全套入口**：支持第一层「发送到 → 小米互联发送」、第二层经典菜单「显示更多选项 → 用小米互联发送」（紧凑模式仅显示文件名与设备球，点击即发并在完成时展示 2 秒蓝勾/红叉覆盖层后自动切回可添加文件模式）、系统托盘首项「发送文件...」及设置页顶部快捷按钮。
-- **窗口位置记忆 & 托盘「双击 / 右键」滑块**：分别记忆设置窗口与发送窗口位置（多屏边界自动钳制且多进程互不覆盖）；设置页支持切换托盘「左键双击打开设置」或「右键单击直达设置」（Windows 下两种模式均不弹右键菜单，发送文件与退出入口均集成在设置中心内）。
+- **窗口位置记忆 & 托盘「双击 / 右键」滑块**：分别记忆设置窗口与发送窗口位置（多屏边界自动钳制且多进程互不覆盖）；设置页支持切换托盘「左键双击打开设置（带右键菜单：打开 / 发送 / 退出）」或「右键单击直达设置（不弹右键菜单）」。
 - **彻底打通真双向互传（实测最快 `50–60 MB/s` · 原生 Windows `wlanapi.dll`）**：自动声明 `WifiCapabilities (0x00601840)` 并通过原生 `wlanapi.dll`（主路径经 `WlanSetProfile` 无子进程拉起，WPA2 口令仅驻留内存不落盘；仅当 `wlanapi.dll` 打开或设置失败回退隐藏 `netsh wlan` 时，才会用受当前用户 + SYSTEM 保护 DACL 写入 `%TEMP%\mi-p2p-<uuid>.xml` 并在命令返回后立即删除，主守护进程启动时会清理超过 5 分钟的残留 `mi-p2p-*.xml` 与孤立 `MiHC-P2P-*` 配置）临时接入手机 5 GHz SoftAP（`DIRECT-...`），搭配 `AES-128-GCM` `opt-level=3`、原地加解密、4 MB TCP 缓冲与 8 通道异步写入管线，实测传输峰值速度可达 **`50–60 MB/s`**，传完自动恢复原 Wi-Fi，**全程不断有线网**；无无线网卡的台式机保持纯 LAN 模式。
 - **统一 `MiSans` 字体 + `ab_glyph` 自适应超清悬浮窗**：主界面与悬浮窗优先加载系统 `MiSans`，悬浮窗采用纯 Rust `ab_glyph` 光栅化（`12 px` 利落圆角、笔画均匀无模糊），依据设备名长度动态加宽卡片避免机型截断，并支持多行文本预览、`58×58` 圆角图片缩略图与多端剪贴板无回声中继。
 - **设置页内置「解析日志 / 日志诊断与反馈」**：手动扫描本地 `daemon.log`（若存在亦涵盖 `ui.log` / `cli.log`），一键识别 `36018`、TCP 超时、mDNS 异常、证书错误、防火墙缺失与右键菜单状态，并生成自动脱敏的 Markdown 报告（尽力而为，公开分享前建议复核）方便反馈。
@@ -110,7 +110,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | `v2.2.0` Rust 后台 (`--daemon`) | 10.0 MB | 20.18 MB | 2.67 MB | 3.54 MB | 0.00% | 仅系统 DLL |
 | **`v2.2.2` Rust 后台 (`--daemon`)** | **10.23 MB** | **22.20 MB** | **3.75 MB** | **4.79 MB** | **0.31%** | **仅系统 DLL** |
 
-> 性能口径说明：上表 Rust 后台内存数据为 **关闭设置窗口后纯 `--daemon` 空闲监听状态**（未连接活跃传输）采样 10 秒所得；已连接与传输中峰值内存未单独做自动化采样；当前版本 `v2.4.4` 含后续安全与可靠性加固，尚未单独复测内存基线。实测传输峰值速度 **`50–60 MB/s`**（Wi-Fi Direct 5 GHz SoftAP / 局域网 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
+> 性能口径说明：上表 Rust 后台内存数据为 **关闭设置窗口后纯 `--daemon` 空闲监听状态**（未连接活跃传输）采样 10 秒所得；已连接与传输中峰值内存未单独做自动化采样；当前版本 `v2.4.5` 含后续安全与可靠性加固，尚未单独复测内存基线。实测传输峰值速度 **`50–60 MB/s`**（Wi-Fi Direct 5 GHz SoftAP / 局域网 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
 
 ### 平台功能矩阵
 
@@ -141,7 +141,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 ### 方式一：下载 Release 一键包（无需配置环境）
 
 1. **建议先停用/卸载原版小米互联**（如无安装可跳过），避免原版 `micont_service` / `MiPcContinuityService` 冲突。
-2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载 **`mi-hyperconnect-win64.zip`**（Linux 用户下载 **`mi-hyperconnect-linux-x86_64.tar.gz`**）与 **`SHA256SUMS.txt`**（本地打包脚本产物为 `MiHyperConnectLite-v2.4.4-win64.zip`；完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
+2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载 **`mi-hyperconnect-win64.zip`**（Linux 用户下载 **`mi-hyperconnect-linux-x86_64.tar.gz`**）与 **`SHA256SUMS.txt`**（本地打包脚本产物名同为 `mi-hyperconnect-win64.zip`；完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
 3. **核对校验值（推荐）**：
    ```powershell
    Get-FileHash -Algorithm SHA256 .\mi-hyperconnect-win64.zip

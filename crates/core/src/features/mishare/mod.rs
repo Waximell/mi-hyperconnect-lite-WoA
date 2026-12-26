@@ -431,4 +431,253 @@ mod tests {
         assert!(cleaned_unicode.encode_utf16().count() <= 200);
         assert!(cleaned_unicode.ends_with(".png"));
     }
+
+    fn build_signed_test_cert(
+        subject_cn: &str,
+        issuer_cn: &str,
+        subject_pub: &p256::ecdsa::VerifyingKey,
+        issuer_key: &p256::ecdsa::SigningKey,
+        serial: u8,
+    ) -> x509_cert::Certificate {
+        use der::{Decode, Encode, asn1::BitString, oid::ObjectIdentifier};
+        use ecdsa::signature::Signer;
+        use spki::{AlgorithmIdentifierOwned, EncodePublicKey, SubjectPublicKeyInfoOwned};
+        use std::str::FromStr;
+        use x509_cert::{Certificate, name::Name, serial_number::SerialNumber, time::Validity};
+
+        fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            let len = content.len();
+            if len < 0x80 {
+                out.push(len as u8);
+            } else if len <= 0xFF {
+                out.push(0x81);
+                out.push(len as u8);
+            } else {
+                out.push(0x82);
+                out.push((len >> 8) as u8);
+                out.push((len & 0xFF) as u8);
+            }
+            out.extend_from_slice(content);
+            out
+        }
+
+        let oid_sig = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+        let sig_alg = AlgorithmIdentifierOwned {
+            oid: oid_sig,
+            parameters: None,
+        };
+        let sig_alg_der = sig_alg.to_der().unwrap();
+        let serial_der = SerialNumber::<x509_cert::certificate::Rfc5280>::new(&[serial])
+            .unwrap()
+            .to_der()
+            .unwrap();
+        let issuer_der = Name::from_str(&format!("CN={issuer_cn}"))
+            .unwrap()
+            .to_der()
+            .unwrap();
+        let validity_der = Validity::<x509_cert::certificate::Rfc5280>::from_now(
+            std::time::Duration::from_secs(3600),
+        )
+        .unwrap()
+        .to_der()
+        .unwrap();
+        let subject_der = Name::from_str(&format!("CN={subject_cn}"))
+            .unwrap()
+            .to_der()
+            .unwrap();
+        let spki_der = SubjectPublicKeyInfoOwned::try_from(
+            subject_pub.to_public_key_der().unwrap().as_bytes(),
+        )
+        .unwrap()
+        .to_der()
+        .unwrap();
+
+        let mut tbs_body = Vec::new();
+        // [0] EXPLICIT Version v3 (INTEGER 2)
+        tbs_body.extend_from_slice(&[0xA0, 0x03, 0x02, 0x01, 0x02]);
+        tbs_body.extend_from_slice(&serial_der);
+        tbs_body.extend_from_slice(&sig_alg_der);
+        tbs_body.extend_from_slice(&issuer_der);
+        tbs_body.extend_from_slice(&validity_der);
+        tbs_body.extend_from_slice(&subject_der);
+        tbs_body.extend_from_slice(&spki_der);
+        let tbs_der = der_tlv(0x30, &tbs_body);
+
+        let sig: p256::ecdsa::DerSignature = issuer_key.sign(&tbs_der);
+        let sig_bits = BitString::from_bytes(sig.to_bytes().as_ref())
+            .unwrap()
+            .to_der()
+            .unwrap();
+
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs_der);
+        cert_body.extend_from_slice(&sig_alg_der);
+        cert_body.extend_from_slice(&sig_bits);
+        let cert_der = der_tlv(0x30, &cert_body);
+        Certificate::from_der(&cert_der).unwrap()
+    }
+
+    fn make_same_account_pc_pair(root: &std::path::Path) -> (crate::Account, crate::Account) {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use p256::{ecdsa::SigningKey, elliptic_curve::Generate};
+        use sha2::{Digest, Sha256};
+        let uid = "1234567890";
+        let ca_key = SigningKey::generate();
+        let ca_cn = format!("lyra-account-{uid}");
+        let cert2 = build_signed_test_cert(&ca_cn, &ca_cn, ca_key.verifying_key(), &ca_key, 1);
+
+        let make_pc = |slug: &str, dev_id: &str, serial: u8| -> crate::Account {
+            let dir = root.join(slug);
+            std::fs::create_dir_all(&dir).unwrap();
+            let pkey = SigningKey::generate();
+            let dev_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(dev_id.as_bytes()));
+            let acc_hash =
+                URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{dev_hash}{uid}").as_bytes()));
+            let cn = format!(
+                "lyra.{acc_hash}.{dev_hash}.{}",
+                crate::Account::PC_DEVICE_TYPE
+            );
+            let cert3 = build_signed_test_cert(&cn, &ca_cn, pkey.verifying_key(), &ca_key, serial);
+            crate::Account {
+                directory: dir,
+                uid: uid.into(),
+                device_id: dev_id.into(),
+                device_type: crate::Account::PC_DEVICE_TYPE,
+                region: crate::ServiceRegion::Cn,
+                pkey,
+                cert2: cert2.clone(),
+                cert3,
+            }
+        };
+        (
+            make_pc("pc-a", "pc-a-device-id-001", 2),
+            make_pc("pc-b", "pc-b-device-id-002", 3),
+        )
+    }
+
+    #[tokio::test]
+    async fn pc_to_pc_loopback_transfers_file_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("mhc-pc2pc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (acc_a, acc_b) = make_same_account_pc_pair(&tmp);
+
+        let mut listener =
+            crate::transport::lan::LanListener::bind(std::net::Ipv4Addr::LOCALHOST, 0)
+                .await
+                .unwrap();
+        let listen_port = listener.local_port();
+
+        let acc_b_srv = acc_b.clone();
+        let accept_task = tokio::spawn(async move {
+            let incoming = listener.accept().await.expect("incoming PC link");
+            let opts = crate::ConnectOptions {
+                device_name: "PC-B".into(),
+                prefer_p2p_upgrade: false,
+                ..Default::default()
+            };
+            let (sess, ready) = crate::Session::accept_lan(
+                &acc_b_srv,
+                incoming.local_ip,
+                incoming.peer,
+                "PC-A".into(),
+                crate::Account::PC_DEVICE_TYPE,
+                incoming.link,
+                opts,
+            )
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+                .await
+                .expect("accept ready timeout")
+                .expect("accept ready channel")
+                .expect("accept ready ok");
+            (sess, listener)
+        });
+
+        let endpoint_b = crate::discovery::DeviceEndpoint {
+            local_ip: std::net::Ipv4Addr::LOCALHOST,
+            ip: std::net::Ipv4Addr::LOCALHOST,
+            port: listen_port,
+            name: "PC-B".into(),
+            device_type: crate::Account::PC_DEVICE_TYPE,
+            instance: format!("mihc-{}", acc_b.short_id()),
+        };
+        let opts_a = crate::ConnectOptions {
+            device_name: "PC-A".into(),
+            prefer_p2p_upgrade: false,
+            timeout: std::time::Duration::from_secs(10),
+            ..Default::default()
+        };
+        let sess_a = crate::Session::connect(&acc_a, &endpoint_b, opts_a)
+            .await
+            .expect("PC-A connect to PC-B");
+        let (sess_b, _listener) = accept_task.await.expect("PC-B accept task");
+
+        // Prepare a test file on PC-A and receive directory on PC-B.
+        let src_file = tmp.join("hello-pc2pc.bin");
+        let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src_file, &payload).unwrap();
+        let recv_dir = tmp.join("received");
+        std::fs::create_dir_all(&recv_dir).unwrap();
+
+        let mishare_b = super::MiShare::new(sess_b.clone(), "PC-B");
+        let recv_task = mishare_b.receive_files_with_policy(
+            recv_dir.clone(),
+            true,
+            super::ReceivePolicy::AutoAccept,
+        );
+        let recv_join = tokio::spawn(async move { recv_task.wait().await });
+
+        // Give receiver a moment to register inbound channel waiter.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let mishare_a = super::MiShare::new(sess_a.clone(), "PC-A");
+        let send_task = mishare_a.send_files(vec![src_file]);
+        let send_res = tokio::time::timeout(std::time::Duration::from_secs(20), send_task.wait())
+            .await
+            .expect("send timed out");
+        let recv_res = tokio::time::timeout(std::time::Duration::from_secs(20), recv_join)
+            .await
+            .expect("recv timed out")
+            .expect("recv join");
+
+        send_res.expect("PC-A send_files succeeded");
+        let received = recv_res.expect("PC-B receive_files succeeded");
+        assert_eq!(received.files.len(), 1);
+        assert_eq!(std::fs::read(&received.files[0].path).unwrap(), payload);
+
+        // Reverse direction: PC-B (acceptor) -> PC-A (initiator) over the SAME session!
+        let src_file_b = tmp.join("reply-from-pcb.bin");
+        let payload_b: Vec<u8> = (0..48 * 1024).map(|i| ((i * 7 + 13) % 251) as u8).collect();
+        std::fs::write(&src_file_b, &payload_b).unwrap();
+        let recv_dir_a = tmp.join("received-a");
+        std::fs::create_dir_all(&recv_dir_a).unwrap();
+
+        let recv_task_a = mishare_a.receive_files_with_policy(
+            recv_dir_a.clone(),
+            true,
+            super::ReceivePolicy::AutoAccept,
+        );
+        let recv_join_a = tokio::spawn(async move { recv_task_a.wait().await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let send_task_b = mishare_b.send_files(vec![src_file_b]);
+        let send_res_b =
+            tokio::time::timeout(std::time::Duration::from_secs(20), send_task_b.wait())
+                .await
+                .expect("reverse send timed out");
+        let recv_res_a = tokio::time::timeout(std::time::Duration::from_secs(20), recv_join_a)
+            .await
+            .expect("reverse recv timed out")
+            .expect("reverse recv join");
+
+        send_res_b.expect("PC-B -> PC-A send_files succeeded");
+        let received_a = recv_res_a.expect("PC-A receive_files succeeded");
+        assert_eq!(received_a.files.len(), 1);
+        assert_eq!(std::fs::read(&received_a.files[0].path).unwrap(), payload_b);
+
+        let _ = sess_a.close().await;
+        let _ = sess_b.close().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

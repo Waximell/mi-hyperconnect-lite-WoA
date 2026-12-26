@@ -20,6 +20,37 @@ pub enum UpdateSource {
     Mirror,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardSyncMode {
+    /// Sync clipboard with all connected devices (default).
+    #[default]
+    All,
+    /// Only sync clipboard with devices explicitly selected in `clipboard_target_peers`.
+    AllowList,
+}
+
+/// Stable identifier used to match a peer in `AppConfig::clipboard_target_peers`.
+/// Prefers the mDNS instance label (survives DHCP IP changes) and falls back to
+/// the peer display name for ephemeral inbound endpoints.
+pub fn clipboard_peer_target_key(instance: &str, name: &str) -> String {
+    let inst = instance.trim();
+    if !inst.is_empty() && !inst.starts_with("lan-in:") {
+        inst.to_ascii_lowercase()
+    } else {
+        name.trim().to_owned()
+    }
+}
+
+/// Returns `true` when `device_type` represents a Windows/Linux PC peer
+/// (`Account::PC_DEVICE_TYPE = 4` or `Account::OTHER_PC_DEVICE_TYPE = 21`).
+pub const fn is_pc_device_type(device_type: u32) -> bool {
+    matches!(
+        device_type,
+        crate::identity::Account::PC_DEVICE_TYPE | crate::identity::Account::OTHER_PC_DEVICE_TYPE
+    )
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -32,6 +63,11 @@ pub struct AppConfig {
     pub send_success_count: u32,
     pub star_prompt_dismissed: bool,
     pub clipboard_sync_enabled: bool,
+    pub clipboard_sync_mode: ClipboardSyncMode,
+    pub clipboard_target_peers: Vec<String>,
+    /// Experimental LAN PC-to-PC transfer toggle (default `false` for zero impact
+    /// on existing phone↔PC transfers when disabled).
+    pub lan_pc_transfer_enabled: bool,
     pub auto_accept_incoming: bool,
     pub show_transfer_popup: bool,
     pub show_clipboard_popup: bool,
@@ -111,6 +147,9 @@ impl Default for AppConfig {
             send_success_count: 0,
             star_prompt_dismissed: false,
             clipboard_sync_enabled: true,
+            clipboard_sync_mode: ClipboardSyncMode::All,
+            clipboard_target_peers: Vec::new(),
+            lan_pc_transfer_enabled: false,
             auto_accept_incoming: false,
             show_transfer_popup: true,
             show_clipboard_popup: true,
@@ -257,16 +296,21 @@ fn save_to_path(path: &std::path::Path, cfg: &AppConfig) -> Result<()> {
 
 /// Cross-process advisory lock file serializing read-modify-write updates to
 /// `config.json` across daemon, Settings, SendFiles, and Update windows (M-21).
+/// Carries a per-acquisition unique ownership token so a stalled process waking
+/// after the 10s stale-lock window cannot delete a newer holder's lock on `Drop` (L-03).
 struct CrossProcessConfigLock {
     path: std::path::PathBuf,
+    token: String,
 }
 
 impl CrossProcessConfigLock {
     fn acquire(config_path: &std::path::Path) -> Result<Self> {
+        use std::io::Write as _;
         let lock_path = config_path.with_extension("json.lock");
         if let Some(parent) = lock_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let token = format!("{}:{}\n", std::process::id(), uuid::Uuid::new_v4().simple());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             match std::fs::OpenOptions::new()
@@ -274,8 +318,19 @@ impl CrossProcessConfigLock {
                 .create_new(true)
                 .open(&lock_path)
             {
-                Ok(_) => {
-                    return Ok(Self { path: lock_path });
+                Ok(mut file) => {
+                    if let Err(err) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&lock_path);
+                        return Err(anyhow::Error::new(err).context(format!(
+                            "failed to write cross-process config lock token {}",
+                            lock_path.display()
+                        )));
+                    }
+                    return Ok(Self {
+                        path: lock_path,
+                        token,
+                    });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Break obviously stale locks left behind by crashed processes.
@@ -309,7 +364,9 @@ impl CrossProcessConfigLock {
 
 impl Drop for CrossProcessConfigLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -320,10 +377,34 @@ impl AppConfig {
         Self {
             auto_start: false,
             clipboard_sync_enabled: false,
+            clipboard_sync_mode: ClipboardSyncMode::All,
+            clipboard_target_peers: Vec::new(),
+            lan_pc_transfer_enabled: false,
             show_clipboard_popup: false,
             auto_accept_incoming: false,
             show_shell_menu: false,
             ..Self::default()
+        }
+    }
+
+    /// Returns `true` when clipboard sync is enabled and the given peer is allowed
+    /// by the current `clipboard_sync_mode` / `clipboard_target_peers` policy.
+    pub fn clipboard_allows_peer(&self, peer_instance: &str, peer_name: &str) -> bool {
+        if !self.clipboard_sync_enabled {
+            return false;
+        }
+        match self.clipboard_sync_mode {
+            ClipboardSyncMode::All => true,
+            ClipboardSyncMode::AllowList => {
+                let key = clipboard_peer_target_key(peer_instance, peer_name);
+                let trimmed_name = peer_name.trim();
+                self.clipboard_target_peers.iter().any(|entry| {
+                    let e = entry.trim();
+                    !e.is_empty()
+                        && (e.eq_ignore_ascii_case(&key)
+                            || (!trimmed_name.is_empty() && e.eq_ignore_ascii_case(trimmed_name)))
+                })
+            }
         }
     }
 
@@ -525,6 +606,30 @@ mod tests {
     }
 
     #[test]
+    fn cross_process_config_lock_drop_does_not_remove_replaced_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("mi-hc-cfg-lock-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let lock_path = cfg_path.with_extension("json.lock");
+
+        let lock_a = CrossProcessConfigLock::acquire(&cfg_path).unwrap();
+        assert!(lock_path.exists());
+        // Simulate another process breaking a stale lock and installing its own token.
+        std::fs::write(&lock_path, "99999:otherholder\n").unwrap();
+        drop(lock_a);
+        assert!(
+            lock_path.exists(),
+            "dropping stale holder must not delete a lock replaced by another holder"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap(),
+            "99999:otherholder\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn v240_fields_roundtrip_snake_case() {
         let cfg = AppConfig {
             update_source: UpdateSource::Mirror,
@@ -590,5 +695,25 @@ mod tests {
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), bad_bytes);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn targeted_clipboard_policy_filters_allow_list_and_defaults_safely() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.clipboard_sync_mode, ClipboardSyncMode::All);
+        assert!(!cfg.lan_pc_transfer_enabled);
+        assert!(cfg.clipboard_allows_peer("inst-a", "Xiaomi 17 Pro"));
+
+        cfg.clipboard_sync_mode = ClipboardSyncMode::AllowList;
+        assert!(!cfg.clipboard_allows_peer("inst-a", "Xiaomi 17 Pro"));
+
+        cfg.clipboard_target_peers
+            .push(clipboard_peer_target_key("INST-A", "Xiaomi 17 Pro"));
+        assert!(cfg.clipboard_allows_peer("inst-a", "Xiaomi 17 Pro"));
+        assert!(!cfg.clipboard_allows_peer("inst-b", "Xiaomi Pad"));
+
+        // Global toggle off overrides allow-list.
+        cfg.clipboard_sync_enabled = false;
+        assert!(!cfg.clipboard_allows_peer("inst-a", "Xiaomi 17 Pro"));
     }
 }

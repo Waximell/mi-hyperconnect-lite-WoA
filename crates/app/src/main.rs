@@ -98,7 +98,15 @@ fn main() -> Result<()> {
         AppConfig::load()
     } else {
         mi_core::common::logging::init_logging_for(log_role, "info");
-        AppConfig::default()
+        AppConfig {
+            device_name: "我的Windows电脑".into(),
+            receive_dir: if cfg!(windows) {
+                PathBuf::from(r"C:\Users\Demo\Downloads\MiHyperConnect")
+            } else {
+                PathBuf::from("/home/demo/Downloads/MiHyperConnect")
+            },
+            ..AppConfig::default()
+        }
     };
 
     if cli.status {

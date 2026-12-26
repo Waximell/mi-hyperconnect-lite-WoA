@@ -18,6 +18,319 @@ const MAX_LAN_PENDING_MESSAGES: usize = 512;
 const MAX_LAN_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LAN_MESSAGE_BYTES: usize = u16::MAX as usize;
 const MAX_LAN_KCP_WAIT_SND: usize = 4096;
+const MAX_INBOUND_LAN_PEERS: usize = 16;
+const INBOUND_PEER_QUEUE_CAP: usize = 256;
+
+/// Returns `true` for private RFC 1918 / loopback / transparent-proxy IPv4 peers
+/// (excluding `192.168.49.0/24` temporary Wi-Fi Direct subnets).
+fn is_allowed_inbound_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, ..] = ip.octets();
+    if a == 192 && b == 168 && c == 49 {
+        return false;
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return true;
+    }
+    ip.is_private() || ip.is_loopback()
+}
+
+fn route_local_ipv4_for_peer(peer_ip: std::net::Ipv4Addr) -> std::net::Ipv4Addr {
+    if peer_ip.is_loopback() {
+        return std::net::Ipv4Addr::LOCALHOST;
+    }
+    // Prefer a physical LAN interface in the peer's subnet so transparent proxies /
+    // TUN adapters (Clash/Mihomo/sing-box/WireGuard) do not hijack `local_ip` (M-04).
+    if let Ok(Some(local_ip)) = crate::discovery::find_local_ip_in_subnet(peer_ip, None) {
+        return local_ip;
+    }
+    std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|probe| {
+            probe.connect((peer_ip, 9))?;
+            probe.local_addr()
+        })
+        .ok()
+        .and_then(|addr| match addr {
+            SocketAddr::V4(v4)
+                if !v4.ip().is_unspecified()
+                    && !super::net_bypass::is_fake_ip_proxy(*v4.ip())
+                    && !super::net_bypass::is_tunnel_or_virtual_adapter_ip(*v4.ip()) =>
+            {
+                Some(*v4.ip())
+            }
+            _ => None,
+        })
+        .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)
+}
+
+/// Newly accepted inbound LAN UDP/KCP peer link demuxed from a shared [`LanListener`].
+pub struct IncomingLanLink {
+    pub local_ip: std::net::Ipv4Addr,
+    pub peer: SocketAddr,
+    pub link: LanLink,
+}
+
+/// Shared UDP/KCP listener demuxing inbound LAN PC-to-PC peers onto per-peer [`LanLink`]s.
+/// Stops listening immediately when dropped.
+pub struct LanListener {
+    local_port: u16,
+    bound_ips: Vec<std::net::Ipv4Addr>,
+    incoming_rx: mpsc::Receiver<IncomingLanLink>,
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl LanListener {
+    /// Bind an inbound UDP listener on `(bind_ip, port)`. Passing `port == 0`
+    /// lets the OS assign an available ephemeral port (retrieved via [`Self::local_port`]).
+    ///
+    /// When `bind_ip` is `0.0.0.0` (`Ipv4Addr::UNSPECIFIED`), binds one UDP socket per
+    /// active physical LAN IPv4 interface on a shared port and applies `IP_UNICAST_IF`
+    /// to each socket so outbound KCP replies bypass transparent proxy / TUN adapters
+    /// while preserving the advertised listen port (`M-04`). Falls back to `0.0.0.0`
+    /// only when no physical LAN interface is currently up.
+    pub async fn bind(bind_ip: std::net::Ipv4Addr, port: u16) -> Result<Self> {
+        if !bind_ip.is_unspecified() {
+            return Self::bind_on_ips(&[bind_ip], port).await;
+        }
+        let mut phys_ips: Vec<std::net::Ipv4Addr> = crate::discovery::interfaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|iface| iface.address)
+            .collect();
+        phys_ips.sort();
+        phys_ips.dedup();
+        if !phys_ips.is_empty() {
+            match Self::bind_on_ips(&phys_ips, port).await {
+                Ok(listener) => return Ok(listener),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "session",
+                        "[lan-listener] per-interface physical bind failed ({phys_ips:?}), falling back to 0.0.0.0: {err:#}"
+                    );
+                }
+            }
+        }
+        Self::bind_on_ips(&[], port).await
+    }
+
+    async fn bind_on_ips(ips: &[std::net::Ipv4Addr], port: u16) -> Result<Self> {
+        let mut bound_sockets: Vec<(Arc<UdpSocket>, std::net::Ipv4Addr)> = Vec::new();
+        let mut bound_ips: Vec<std::net::Ipv4Addr> = Vec::new();
+        let local_port: u16;
+
+        if ips.is_empty() {
+            let socket = Arc::new(UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await?);
+            disable_udp_connreset(&socket);
+            local_port = socket.local_addr()?.port();
+            bound_sockets.push((socket, std::net::Ipv4Addr::UNSPECIFIED));
+        } else {
+            let attempts = if port == 0 && ips.len() > 1 { 4 } else { 1 };
+            let mut chosen_port = port;
+            let mut last_err: Option<io::Error> = None;
+
+            for attempt in 0..attempts {
+                bound_sockets.clear();
+                bound_ips.clear();
+                let first_ip = ips[0];
+                let first_sock =
+                    match super::net_bypass::bind_udp_to_local_port(first_ip, port).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            last_err = Some(err);
+                            continue;
+                        }
+                    };
+                disable_udp_connreset(&first_sock);
+                let assigned_port = first_sock.local_addr()?.port();
+                chosen_port = assigned_port;
+                bound_sockets.push((Arc::new(first_sock), first_ip));
+                bound_ips.push(first_ip);
+
+                let mut retry_new_port = false;
+                for &ip in &ips[1..] {
+                    match super::net_bypass::bind_udp_to_local_port(ip, assigned_port).await {
+                        Ok(sock) => {
+                            disable_udp_connreset(&sock);
+                            bound_sockets.push((Arc::new(sock), ip));
+                            bound_ips.push(ip);
+                        }
+                        Err(err) => {
+                            if attempt + 1 < attempts {
+                                retry_new_port = true;
+                                break;
+                            }
+                            tracing::warn!(
+                                target: "session",
+                                "[lan-listener] could not bind secondary interface {ip}:{assigned_port}: {err}"
+                            );
+                        }
+                    }
+                }
+                if !retry_new_port {
+                    last_err = None;
+                    break;
+                }
+            }
+
+            if bound_sockets.is_empty() {
+                return Err(last_err
+                    .map(anyhow::Error::from)
+                    .unwrap_or_else(|| anyhow::anyhow!("failed to bind any LAN listener socket")));
+            }
+            bound_ips.sort();
+            bound_ips.dedup();
+            local_port = chosen_port;
+        }
+
+        let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingLanLink>(16);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let peers: Arc<Mutex<std::collections::HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let mut tasks = Vec::with_capacity(bound_sockets.len());
+
+        for (socket, sock_ip) in bound_sockets {
+            let incoming_tx = incoming_tx.clone();
+            let mut stop_rx = stop_rx.clone();
+            let peers = peers.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; 65535];
+                loop {
+                    let recv_res = tokio::select! {
+                        biased;
+                        _ = crate::session::wait_cancelled(&mut stop_rx) => break,
+                        res = socket.recv_from(&mut buf) => res,
+                    };
+                    let (n, peer) = match recv_res {
+                        Ok(v) => v,
+                        Err(err) if is_transient_udp_error(&err) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            continue;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "session",
+                                "[lan-listener] fatal recv_from error on {sock_ip}: {err}"
+                            );
+                            break;
+                        }
+                    };
+                    let peer_ip = match peer.ip() {
+                        std::net::IpAddr::V4(v4) => v4,
+                        std::net::IpAddr::V6(_) => continue,
+                    };
+                    if !is_allowed_inbound_lan_ipv4(peer_ip) {
+                        continue;
+                    }
+                    let packet = buf[..n].to_vec();
+                    let existing_tx = {
+                        let mut guard = peers.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.retain(|_, tx| !tx.is_closed());
+                        guard.get(&peer).cloned()
+                    };
+                    if let Some(tx) = existing_tx {
+                        let _ = tx.try_send(packet);
+                        continue;
+                    }
+                    let peer_rx = {
+                        let mut guard = peers.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(tx) = guard.get(&peer).cloned() {
+                            drop(guard);
+                            let _ = tx.try_send(packet);
+                            continue;
+                        }
+                        if guard.len() >= MAX_INBOUND_LAN_PEERS {
+                            continue;
+                        }
+                        let (peer_tx, peer_rx) = mpsc::channel(INBOUND_PEER_QUEUE_CAP);
+                        let _ = peer_tx.try_send(packet);
+                        guard.insert(peer, peer_tx);
+                        peer_rx
+                    };
+                    let local_ip = if !sock_ip.is_unspecified() {
+                        sock_ip
+                    } else {
+                        route_local_ipv4_for_peer(peer_ip)
+                    };
+                    match LanLink::new(PhysicalIo {
+                        socket: socket.clone(),
+                        peer,
+                        incoming: Some(peer_rx),
+                    }) {
+                        Ok(link) => {
+                            if incoming_tx
+                                .try_send(IncomingLanLink {
+                                    local_ip,
+                                    peer,
+                                    link,
+                                })
+                                .is_err()
+                            {
+                                peers
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&peer);
+                            }
+                        }
+                        Err(err) => {
+                            peers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&peer);
+                            tracing::warn!(
+                                target: "session",
+                                "[lan-listener] failed to create LanLink for {peer}: {err:#}"
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+        Ok(Self {
+            local_port,
+            bound_ips,
+            incoming_rx,
+            stop_tx,
+            tasks,
+        })
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    /// Physical IPv4 addresses this listener is bound to (empty when using the
+    /// `0.0.0.0` fallback while no physical LAN interface was available).
+    pub fn bound_ips(&self) -> &[std::net::Ipv4Addr] {
+        &self.bound_ips
+    }
+
+    /// Returns `true` when this listener is bound to the exact set of usable LAN
+    /// IPv4 addresses in `ips` (used to decide whether `NetworkChanged` requires
+    /// rebinding the listener onto new physical NICs).
+    pub fn matches_ips(&self, ips: &[std::net::Ipv4Addr]) -> bool {
+        let mut expected: Vec<std::net::Ipv4Addr> = ips
+            .iter()
+            .copied()
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+            .collect();
+        expected.sort();
+        expected.dedup();
+        self.bound_ips == expected
+    }
+
+    pub async fn accept(&mut self) -> Option<IncomingLanLink> {
+        self.incoming_rx.recv().await
+    }
+}
+
+impl Drop for LanListener {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send_replace(true);
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
 
 #[derive(Default)]
 struct PendingQueue {
@@ -585,5 +898,50 @@ mod tests {
             io::ErrorKind::PermissionDenied,
             "denied",
         )));
+    }
+
+    #[tokio::test]
+    async fn lan_listener_binds_ephemeral_port_and_accepts_loopback_peer() {
+        assert!(is_allowed_inbound_lan_ipv4(std::net::Ipv4Addr::new(
+            192, 168, 1, 10
+        )));
+        assert!(is_allowed_inbound_lan_ipv4(std::net::Ipv4Addr::LOCALHOST));
+        assert!(!is_allowed_inbound_lan_ipv4(std::net::Ipv4Addr::new(
+            192, 168, 49, 2
+        )));
+        assert!(!is_allowed_inbound_lan_ipv4(std::net::Ipv4Addr::new(
+            8, 8, 8, 8
+        )));
+
+        let mut listener = LanListener::bind(std::net::Ipv4Addr::LOCALHOST, 0)
+            .await
+            .unwrap();
+        let port = listener.local_port();
+        assert!(port > 0);
+        assert_eq!(listener.bound_ips(), &[std::net::Ipv4Addr::LOCALHOST]);
+        assert!(!listener.matches_ips(&[std::net::Ipv4Addr::new(192, 168, 1, 10)]));
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender_addr = sender.local_addr().unwrap();
+        sender
+            .send_to(b"hello-kcp", ("127.0.0.1", port))
+            .await
+            .unwrap();
+
+        let incoming = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("listener must accept loopback peer")
+            .expect("listener channel open");
+        assert_eq!(incoming.peer, sender_addr);
+        assert_eq!(incoming.local_ip, std::net::Ipv4Addr::LOCALHOST);
+    }
+
+    #[tokio::test]
+    async fn lan_listener_wildcard_fallback_reports_empty_bound_ips() {
+        let listener = LanListener::bind_on_ips(&[], 0).await.unwrap();
+        assert!(listener.local_port() > 0);
+        assert!(listener.bound_ips().is_empty());
+        assert!(listener.matches_ips(&[]));
+        assert!(!listener.matches_ips(&[std::net::Ipv4Addr::new(192, 168, 1, 10)]));
     }
 }

@@ -183,10 +183,7 @@ impl PhysicalActor {
             connection.channel_ready = false;
             connection.sdk_port = None;
             if self.physical_active(connection.physical) {
-                return self.queue_on(
-                    connection.physical,
-                    &close_frame(connection.local, connection.remote, full),
-                );
+                return self.queue_on(connection.physical, &close_frame(&connection));
             }
         }
         Ok(())
@@ -421,10 +418,7 @@ impl PhysicalActor {
                 if let Some(channel) = &connection.channel {
                     channel.notify_closed("channel closing".into());
                 }
-                (
-                    connection.physical,
-                    close_frame(connection.local, connection.remote, connection.full),
-                )
+                (connection.physical, close_frame(connection))
             } else {
                 let Some(mut connection) = self.connections.remove(&full) else {
                     return Ok(());
@@ -435,10 +429,7 @@ impl PhysicalActor {
                 connection.channel_generation = None;
                 connection.channel_ready = false;
                 connection.sdk_port = None;
-                (
-                    connection.physical,
-                    close_frame(connection.local, connection.remote, connection.full),
-                )
+                (connection.physical, close_frame(&connection))
             }
         };
         self.queue_on(physical, &packet)?;
@@ -449,10 +440,7 @@ impl PhysicalActor {
         let mut closing = Vec::new();
         for connection in self.connections.values() {
             if connection.remote != 0 && self.physical_active(connection.physical) {
-                closing.push((
-                    connection.physical,
-                    close_frame(connection.local, connection.remote, connection.full),
-                ));
+                closing.push((connection.physical, close_frame(connection)));
             }
             if let Some(channel) = &connection.channel {
                 channel.notify_closed("local close requested".into());
@@ -477,11 +465,15 @@ impl PhysicalActor {
     }
 }
 
-fn close_frame(local: u8, remote: u8, full: u32) -> Vec<u8> {
+fn close_frame(c: &super::LogicalConnection) -> Vec<u8> {
     LogicalFrame {
-        local,
-        remote,
-        full,
+        local: c.local,
+        remote: if c.peer_local != 0 {
+            c.peer_local
+        } else {
+            c.remote
+        },
+        full: c.full,
         encrypted: false,
         body: LogicalBody::Close(LogicalClose {
             reason: Some(15001),

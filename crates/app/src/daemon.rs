@@ -81,6 +81,10 @@ pub enum DaemonEvent {
         #[serde(default)]
         thumb_path: Option<String>,
     },
+    LanPcStatus {
+        listening_port: Option<u16>,
+        advertising: bool,
+    },
     Log(String),
 }
 
@@ -216,6 +220,8 @@ impl Drop for SupervisedTask {
 struct ConnectedPeer {
     endpoint: DeviceEndpoint,
     session: Session,
+    live_key: Arc<Mutex<PeerKey>>,
+    peer_identity: Arc<Mutex<(String, String)>>,
     events: tokio::sync::broadcast::Receiver<SessionEvent>,
     receive_task: SupervisedTask,
     clipboard_task: SupervisedTask,
@@ -229,7 +235,65 @@ impl ConnectedPeer {
     }
 }
 
-type PeerClipboardMap = Arc<Mutex<BTreeMap<PeerKey, (u64, String, Clipboard)>>>;
+type PeerClipboardMap =
+    Arc<Mutex<BTreeMap<PeerKey, (u64, Arc<Mutex<(String, String)>>, Clipboard)>>>;
+
+/// Atomically updates `live_key` and migrates any already-registered entry in
+/// `cb_peers` from `old_key` to `new_key` under a single lock order (`cb_peers`
+/// then `live_key`) so a concurrently opening clipboard worker can never insert
+/// under a stale ephemeral port key (`R-01`).
+fn promote_cb_peer_key<V>(
+    cb_peers: &Mutex<BTreeMap<PeerKey, V>>,
+    live_key: &Mutex<PeerKey>,
+    old_key: PeerKey,
+    new_key: PeerKey,
+) {
+    let mut map = lock_unpoisoned(cb_peers);
+    *lock_unpoisoned(live_key) = new_key;
+    if old_key != new_key
+        && let Some(entry) = map.remove(&old_key)
+    {
+        map.insert(new_key, entry);
+    }
+}
+
+/// Inserts a clipboard entry into `cb_peers` under the peer's current `live_key`
+/// using the same lock order (`cb_peers` then `live_key`) as [`promote_cb_peer_key`].
+fn insert_cb_peer_under_live_key<V>(
+    cb_peers: &Mutex<BTreeMap<PeerKey, V>>,
+    live_key: &Mutex<PeerKey>,
+    value: V,
+) -> PeerKey {
+    let mut map = lock_unpoisoned(cb_peers);
+    let current_key = *lock_unpoisoned(live_key);
+    map.insert(current_key, value);
+    current_key
+}
+
+/// Resolves the active session key for an endpoint. Matches `(ip, port)` directly
+/// first, and for PC peers falls back to any live PC session with the same IP
+/// (bridging inbound ephemeral UDP source ports and mDNS listen ports, H-01).
+fn find_live_session_key_for_endpoint(
+    sessions: &BTreeMap<PeerKey, ConnectedPeer>,
+    ep: &DeviceEndpoint,
+) -> Option<PeerKey> {
+    let direct = (ep.ip, ep.port);
+    if sessions
+        .get(&direct)
+        .is_some_and(|p| !p.session.is_closed())
+    {
+        return Some(direct);
+    }
+    if mi_core::config::is_pc_device_type(ep.device_type) {
+        return sessions.iter().find_map(|(&k, p)| {
+            (!p.session.is_closed()
+                && mi_core::config::is_pc_device_type(p.endpoint.device_type)
+                && p.endpoint.ip == ep.ip)
+                .then_some(k)
+        });
+    }
+    None
+}
 
 #[derive(Clone)]
 struct SharedClipboardState {
@@ -777,13 +841,80 @@ enum ClipPeerOutcome {
 /// and retries only after sync has been toggled off and back on, so enabling
 /// cross-device clipboard on the peer plus an off→on toggle here recovers
 /// without reconnecting the device.
-async fn run_clip_peer_lifecycle<F, Fut, G>(
-    clip_enabled_rx: &mut tokio::sync::watch::Receiver<bool>,
+/// Snapshot of the user's clipboard sync policy broadcast to every per-peer
+/// clipboard task via `tokio::sync::watch` so toggling sync or editing target
+/// devices takes effect immediately without reconnecting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClipboardSyncPolicy {
+    enabled: bool,
+    mode: mi_core::ClipboardSyncMode,
+    targets: Vec<String>,
+}
+
+impl ClipboardSyncPolicy {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            enabled: cfg.clipboard_sync_enabled,
+            mode: cfg.clipboard_sync_mode,
+            targets: cfg.clipboard_target_peers.clone(),
+        }
+    }
+
+    fn allows(&self, instance: &str, name: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match self.mode {
+            mi_core::ClipboardSyncMode::All => true,
+            mi_core::ClipboardSyncMode::AllowList => {
+                let key = mi_core::config::clipboard_peer_target_key(instance, name);
+                let trimmed_name = name.trim();
+                self.targets.iter().any(|entry| {
+                    let e = entry.trim();
+                    !e.is_empty()
+                        && (e.eq_ignore_ascii_case(&key)
+                            || (!trimmed_name.is_empty() && e.eq_ignore_ascii_case(trimmed_name)))
+                })
+            }
+        }
+    }
+}
+
+/// Deterministic tie-breaker for LAN PC-to-PC connections: when two PCs
+/// discover each other over mDNS, only the one with the lexicographically
+/// smaller `(own_instance, local_ip)` initiates outbound `Session::connect`,
+/// while the peer waits to accept on its `LanListener`.
+fn should_initiate_pc_connection(
+    own_instance: &str,
+    peer_instance: &str,
+    local_ip: Ipv4Addr,
+    peer_ip: Ipv4Addr,
+) -> bool {
+    let normalize = |raw: &str| -> String {
+        raw.trim()
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let own = normalize(own_instance);
+    let peer = normalize(peer_instance);
+    match own.cmp(&peer) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => local_ip < peer_ip,
+    }
+}
+
+async fn run_clip_peer_lifecycle_with_policy<T, P, F, Fut, G>(
+    policy_rx: &mut tokio::sync::watch::Receiver<T>,
+    is_allowed: P,
     is_gone: G,
     disabled_poll: Duration,
     mut open_and_run: F,
 ) where
-    F: FnMut(tokio::sync::watch::Receiver<bool>) -> Fut,
+    P: Fn(&T) -> bool,
+    F: FnMut(tokio::sync::watch::Receiver<T>) -> Fut,
     Fut: std::future::Future<Output = ClipPeerOutcome>,
     G: Fn() -> bool,
 {
@@ -791,9 +922,9 @@ async fn run_clip_peer_lifecycle<F, Fut, G>(
         if is_gone() {
             return;
         }
-        if !*clip_enabled_rx.borrow() {
+        if !is_allowed(&policy_rx.borrow()) {
             tokio::select! {
-                res = clip_enabled_rx.changed() => {
+                res = policy_rx.changed() => {
                     if res.is_err() {
                         return;
                     }
@@ -802,47 +933,55 @@ async fn run_clip_peer_lifecycle<F, Fut, G>(
             }
             continue;
         }
-        // Mark the current value as seen before opening: afterwards, a
-        // `changed()` on this receiver means the user toggled sync during or
-        // after this open attempt, never a stale notification from an earlier
-        // enabled period. The `WaitForToggle` wait below relies on that to
-        // tell "already toggled off→on, retry now" from "no toggle yet".
-        let _ = *clip_enabled_rx.borrow_and_update();
-        match open_and_run(clip_enabled_rx.clone()).await {
+        let _ = policy_rx.borrow_and_update();
+        match open_and_run(policy_rx.clone()).await {
             ClipPeerOutcome::Disabled => continue,
-            ClipPeerOutcome::WaitForToggle => {
-                // Open failed while sync is (still) on. Wait for at least one
-                // `changed()` before retrying: if it lands on `true` the user
-                // has toggled off→on (possibly during the failed open) and the
-                // outer loop reopens; if it lands on `false` the outer loop
-                // falls into the disabled wait. Either way the notification is
-                // consumed here and the version re-synced before the next
-                // open, so a repeatedly failing open can never busy-loop.
-                // `disabled_poll` ticks re-check `is_gone` so a dead peer's
-                // task still exits without a toggle.
-                loop {
-                    if is_gone() {
-                        return;
-                    }
-                    if !*clip_enabled_rx.borrow() {
-                        // Toggled off during the failed open: hand over to
-                        // the disabled wait at the top of the outer loop.
-                        break;
-                    }
-                    tokio::select! {
-                        res = clip_enabled_rx.changed() => {
-                            if res.is_err() {
-                                return;
-                            }
+            ClipPeerOutcome::WaitForToggle => loop {
+                if is_gone() {
+                    return;
+                }
+                if !is_allowed(&policy_rx.borrow()) {
+                    break;
+                }
+                tokio::select! {
+                    res = policy_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                        // Only leave `WaitForToggle` when THIS peer was actually
+                        // disallowed (toggled off); edits to unrelated peers in
+                        // the allow-list must not trigger spurious retries (L-01).
+                        if !is_allowed(&policy_rx.borrow()) {
                             break;
                         }
-                        _ = tokio::time::sleep(disabled_poll) => {}
                     }
+                    _ = tokio::time::sleep(disabled_poll) => {}
                 }
-            }
+            },
             ClipPeerOutcome::Ended | ClipPeerOutcome::SenderGone => return,
         }
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn run_clip_peer_lifecycle<F, Fut, G>(
+    clip_enabled_rx: &mut tokio::sync::watch::Receiver<bool>,
+    is_gone: G,
+    disabled_poll: Duration,
+    open_and_run: F,
+) where
+    F: FnMut(tokio::sync::watch::Receiver<bool>) -> Fut,
+    Fut: std::future::Future<Output = ClipPeerOutcome>,
+    G: Fn() -> bool,
+{
+    run_clip_peer_lifecycle_with_policy(
+        clip_enabled_rx,
+        |enabled| *enabled,
+        is_gone,
+        disabled_poll,
+        open_and_run,
+    )
+    .await;
 }
 
 fn should_end_session_on_receive_error(session_closed: bool, _err: &str) -> bool {
@@ -869,18 +1008,13 @@ fn resolve_receive_policy(
 
 struct PeerClipboardGuard {
     peers: PeerClipboardMap,
-    key: PeerKey,
     peer_gen: u64,
 }
 
 impl Drop for PeerClipboardGuard {
     fn drop(&mut self) {
         let mut g = lock_unpoisoned(&self.peers);
-        if g.get(&self.key)
-            .is_some_and(|(cur_gen, _, _)| *cur_gen == self.peer_gen)
-        {
-            g.remove(&self.key);
-        }
+        g.retain(|_, (cur_gen, _, _)| *cur_gen != self.peer_gen);
     }
 }
 
@@ -905,15 +1039,16 @@ fn emit_send_terminal(
     })));
 }
 
-fn build_mdns_advertisement(
+fn build_mdns_advertisement_on_port(
     acc: &Account,
     device_name: &str,
+    port: u16,
 ) -> mi_core::discovery::MdnsAdvertisement {
     mi_core::discovery::MdnsAdvertisement {
         instance_id: format!("mihc-{}", acc.short_id()),
         device_name: device_name.to_owned(),
         device_type: acc.device_type,
-        port: mi_core::discovery::DEFAULT_ADVERTISE_PORT,
+        port,
     }
 }
 
@@ -942,19 +1077,32 @@ async fn connect_with_p2p(
         );
         ep.local_ip = wired_ip;
     }
+    let is_pc_peer = mi_core::config::is_pc_device_type(ep.device_type);
     let opts = ConnectOptions {
         device_name,
-        wifi_capabilities: wlan
-            .as_ref()
-            .map(|_| mi_core::WifiCapabilities::gc_capable()),
-        p2p_device_address: wlan.as_ref().map(|w| w.mac_address.clone()),
-        prefer_p2p_upgrade: high_speed_transfer,
+        wifi_capabilities: if is_pc_peer {
+            None
+        } else {
+            wlan.as_ref()
+                .map(|_| mi_core::WifiCapabilities::gc_capable())
+        },
+        p2p_device_address: if is_pc_peer {
+            None
+        } else {
+            wlan.as_ref().map(|w| w.mac_address.clone())
+        },
+        prefer_p2p_upgrade: if is_pc_peer {
+            false
+        } else {
+            high_speed_transfer
+        },
         ..Default::default()
     };
     let res = Session::connect(acc, &ep, opts)
         .await
         .map_err(|e| format!("{e:#}"));
-    if let Ok(ref sess) = res
+    if !is_pc_peer
+        && let Ok(ref sess) = res
         && let Some(w) = wlan
     {
         mi_core::transport::p2p_win::spawn_inbound_p2p_handler(
@@ -1309,10 +1457,11 @@ where
                 }
 
                 let auto_accept_flag = Arc::new(AtomicBool::new(initial_config.auto_accept_incoming));
-                // Dynamic clipboard-sync switch: per-peer clipboard tasks only open
-                // their channel while this is `true` (see `run_clip_peer_lifecycle`).
-                let (clip_enabled_tx, clip_enabled_rx) =
-                    tokio::sync::watch::channel(initial_config.clipboard_sync_enabled);
+                // Dynamic clipboard-sync policy: per-peer clipboard tasks only open
+                // their channel while allowed by this policy (supports both global
+                // toggle and targeted device allow-list).
+                let (clip_policy_tx, clip_policy_rx) =
+                    tokio::sync::watch::channel(ClipboardSyncPolicy::from_config(&initial_config));
                 let cfg = Arc::new(Mutex::new(initial_config));
                 let (cfg_save_tx, mut cfg_save_rx) = tmpsc::channel::<ConfigSaveMsg>(32);
                 let mut cfg_save_tx = Some(cfg_save_tx);
@@ -1500,6 +1649,7 @@ where
                     tmpsc::channel::<(u64, PeerKey, DeviceEndpoint, Result<Session, String>)>(16);
 
                 let (mut mdns_watcher, mut mdns_rx) = MdnsWatcher::start();
+                let mut lan_listener: Option<mi_core::transport::lan::LanListener> = None;
                 let mut net_check_tick = tokio::time::interval(Duration::from_secs(3));
                 net_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut reconnect_tick = tokio::time::interval(Duration::from_secs(2));
@@ -1551,11 +1701,8 @@ where
                                 }
                             }
                         });
-                        let dev_name_adv = lock_unpoisoned(&cfg).device_name.clone();
-                        mdns_watcher.set_advertisement(Some(build_mdns_advertisement(
-                            &acc,
-                            &dev_name_adv,
-                        )));
+                        // M-04: Do not advertise an un-listened LAN port until an inbound
+                        // LAN UDP/KCP acceptor is implemented; keep browse-only discovery.
                         active_account = Some((rec, acc));
                     }
                     Ok(None) => emit(DaemonEvent::AccountUpdated(None)),
@@ -1638,15 +1785,41 @@ where
                     } else if connecting_ref.contains(&key) {
                         return;
                     }
-                    connecting_ref.insert(key);
                     let acc_c = acc.clone();
-                    let (dev_name, high_speed) = {
+                    let (dev_name, high_speed, lan_pc_enabled) = {
                         let g = lock_unpoisoned(cfg_arc);
-                        (g.device_name.clone(), g.high_speed_transfer)
+                        (
+                            g.device_name.clone(),
+                            g.high_speed_transfer,
+                            g.lan_pc_transfer_enabled,
+                        )
                     };
+                    let is_pc_peer = mi_core::config::is_pc_device_type(ep.device_type);
+                    if is_pc_peer {
+                        if !lan_pc_enabled {
+                            return;
+                        }
+                        if sessions_ref.values().any(|p| p.endpoint.ip == ep.ip) {
+                            return;
+                        }
+                        let own_instance = format!("mihc-{}", acc.short_id());
+                        if !force
+                            && !should_initiate_pc_connection(
+                                &own_instance,
+                                &ep.instance,
+                                ep.local_ip,
+                                ep.ip,
+                            )
+                        {
+                            return;
+                        }
+                    }
+                    let effective_high_speed = if is_pc_peer { false } else { high_speed };
+                    connecting_ref.insert(key);
                     let tx_c = done_tx.clone();
                     let handle = tokio::spawn(async move {
-                        let (ep, res) = connect_with_p2p(&acc_c, ep, dev_name, high_speed).await;
+                        let (ep, res) =
+                            connect_with_p2p(&acc_c, ep, dev_name, effective_high_speed).await;
                         let _ = tx_c.send((epoch, key, ep, res)).await;
                     });
                     connect_aborts_ref.insert(key, handle.abort_handle());
@@ -1709,17 +1882,22 @@ where
                                     }
                                     let events = sess.events();
                                     let dev_name = lock_unpoisoned(&cfg).device_name.clone();
+                                    let live_key = Arc::new(Mutex::new(key));
+                                    let peer_identity = Arc::new(Mutex::new((
+                                        ep.instance.clone(),
+                                        ep.name.clone(),
+                                    )));
                                     let (receive_task, clipboard_task) = spawn_peer_workers(
-                                        key,
+                                        live_key.clone(),
                                         ep.local_ip,
                                         &sess,
-                                        ep.name.clone(),
+                                        peer_identity.clone(),
                                         dev_name,
                                         cfg.clone(),
                                         auto_accept_flag.clone(),
                                         account_epoch_shared.clone(),
                                         cb_state.clone(),
-                                        clip_enabled_rx.clone(),
+                                        clip_policy_rx.clone(),
                                         confirm_offer.clone(),
                                         emit.clone(),
                                     );
@@ -1727,11 +1905,20 @@ where
                                         "Lyra 会话建立成功：{} ({})",
                                         ep.name, ep.ip
                                     )));
+                                    if mi_core::config::is_pc_device_type(ep.device_type)
+                                        && !devices_by_instance.values().any(|d| d.ip == ep.ip)
+                                    {
+                                        device_last_seen.insert(ep.instance.clone(), Instant::now());
+                                        devices_by_instance.insert(ep.instance.clone(), ep.clone());
+                                        broadcast_devices(&devices_by_instance, &emit);
+                                    }
                                     sessions.insert(
                                         key,
                                         ConnectedPeer {
                                             endpoint: ep,
                                             session: sess,
+                                            live_key,
+                                            peer_identity,
                                             events,
                                             receive_task,
                                             clipboard_task,
@@ -1757,6 +1944,107 @@ where
                                     }
                                 }
                             }
+                        }
+                        Some(incoming) = async {
+                            match lan_listener.as_mut() {
+                                Some(l) => l.accept().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let lan_pc_enabled = lock_unpoisoned(&cfg).lan_pc_transfer_enabled;
+                            if !service_running || !lan_pc_enabled {
+                                continue;
+                            }
+                            let Some((_, acc)) = &active_account else {
+                                continue;
+                            };
+                            let peer_ip = match incoming.peer.ip() {
+                                std::net::IpAddr::V4(v4) => v4,
+                                std::net::IpAddr::V6(_) => continue,
+                            };
+                            if sessions.values().any(|p| p.endpoint.ip == peer_ip) {
+                                tracing::debug!(
+                                    "ignoring duplicate inbound LAN PC connection from already-connected peer {peer_ip}"
+                                );
+                                continue;
+                            }
+                            let discovered = devices_by_instance
+                                .values()
+                                .find(|d| d.ip == peer_ip)
+                                .cloned();
+                            let peer_name = discovered
+                                .as_ref()
+                                .map(|d| d.name.clone())
+                                .unwrap_or_else(|| format!("PC ({peer_ip})"));
+                            let peer_type = discovered
+                                .as_ref()
+                                .map(|d| d.device_type)
+                                .unwrap_or(Account::PC_DEVICE_TYPE);
+                            let peer_instance = discovered
+                                .as_ref()
+                                .map(|d| d.instance.clone())
+                                .unwrap_or_else(|| format!("lan-in:{peer_ip}"));
+                            // Prefer the peer's canonical mDNS listen port when already
+                            // discovered so `sessions`, `connected_peers`, and `SendFiles`
+                            // share the same `PeerKey` (H-01).
+                            let canonical_port = discovered
+                                .as_ref()
+                                .map(|d| d.port)
+                                .unwrap_or(incoming.peer.port());
+                            let key: PeerKey = (peer_ip, canonical_port);
+                            if connecting.contains(&key) {
+                                continue;
+                            }
+                            connecting.insert(key);
+                            let dev_name = lock_unpoisoned(&cfg).device_name.clone();
+                            let acc_c = acc.clone();
+                            let tx_c = connect_done_tx.clone();
+                            let epoch = account_epoch;
+                            let ep = DeviceEndpoint {
+                                local_ip: incoming.local_ip,
+                                ip: peer_ip,
+                                port: canonical_port,
+                                name: peer_name.clone(),
+                                device_type: peer_type,
+                                instance: peer_instance,
+                            };
+                            let handle = tokio::spawn(async move {
+                                let opts = ConnectOptions {
+                                    device_name: dev_name,
+                                    prefer_p2p_upgrade: false,
+                                    ..ConnectOptions::default()
+                                };
+                                let res = match Session::accept_lan(
+                                    &acc_c,
+                                    incoming.local_ip,
+                                    incoming.peer,
+                                    peer_name,
+                                    peer_type,
+                                    incoming.link,
+                                    opts,
+                                ) {
+                                    Ok((sess, waiting)) => {
+                                        match tokio::time::timeout(Duration::from_secs(15), waiting).await {
+                                            Ok(Ok(Ok(()))) => Ok(sess),
+                                            Ok(Ok(Err(e))) => {
+                                                let _ = sess.close().await;
+                                                Err(format!("{e:#}"))
+                                            }
+                                            Ok(Err(_)) => {
+                                                let _ = sess.close().await;
+                                                Err("inbound LAN PC session closed before auth".into())
+                                            }
+                                            Err(_) => {
+                                                let _ = sess.close().await;
+                                                Err("inbound LAN PC session auth timed out".into())
+                                            }
+                                        }
+                                    }
+                                    Err(e) => Err(format!("{e:#}")),
+                                };
+                                let _ = tx_c.send((epoch, key, ep, res)).await;
+                            });
+                            active_connect_aborts.insert(key, handle.abort_handle());
                         }
                         _ = login_notify.notified() => {
                             while let Some((qr_epoch, _done_qr_gen, rec, acc)) = pop_pending_login(&login_gate) {
@@ -1813,13 +2101,30 @@ where
                                     rec.display_name(),
                                     acc.short_id()
                                 )));
-                                let dev_name_adv = lock_unpoisoned(&cfg).device_name.clone();
-                                mdns_watcher.set_advertisement(Some(build_mdns_advertisement(
-                                    &acc,
-                                    &dev_name_adv,
-                                )));
                                 active_account = Some((rec, acc.clone()));
                                 connect_backoff.clear();
+                                if service_running && lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {
+                                    match mi_core::transport::lan::LanListener::bind(Ipv4Addr::UNSPECIFIED, 0).await {
+                                        Ok(listener) => {
+                                            let port = listener.local_port();
+                                            let dev_name = lock_unpoisoned(&cfg).device_name.clone();
+                                            mdns_watcher.set_advertisement(Some(
+                                                build_mdns_advertisement_on_port(&acc, &dev_name, port),
+                                            ));
+                                            lan_listener = Some(listener);
+                                            emit(DaemonEvent::LanPcStatus {
+                                                listening_port: Some(port),
+                                                advertising: true,
+                                            });
+                                            emit(DaemonEvent::Log(format!(
+                                                "局域网 PC 互传监听已启动（UDP 端口 {port}），已广播本机服务。"
+                                            )));
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!("启动局域网 PC 互传监听失败: {err:#}");
+                                        }
+                                    }
+                                }
                                 mdns_watcher.refresh();
                                 if service_running {
                                     let unique: BTreeMap<PeerKey, DeviceEndpoint> = devices_by_instance
@@ -1838,6 +2143,15 @@ where
                                     if ep.ip.octets()[..3] == [192, 168, 49] {
                                         tracing::debug!(
                                             "ignoring temporary P2P subnet mDNS endpoint: {} ({}:{})",
+                                            ep.name, ep.ip, ep.port
+                                        );
+                                        continue;
+                                    }
+                                    if mi_core::config::is_pc_device_type(ep.device_type)
+                                        && !lock_unpoisoned(&cfg).lan_pc_transfer_enabled
+                                    {
+                                        tracing::debug!(
+                                            "ignoring LAN PC mDNS endpoint while lan_pc_transfer_enabled=false: {} ({}:{})",
                                             ep.name, ep.ip, ep.port
                                         );
                                         continue;
@@ -1874,6 +2188,61 @@ where
                                     }
                                     device_last_seen.insert(ep.instance.clone(), Instant::now());
                                     devices_by_instance.insert(ep.instance.clone(), ep.clone());
+                                    // If an inbound PC session arrived before mDNS discovery,
+                                    // promote its key to `(ep.ip, ep.port)`, refresh its live
+                                    // clipboard identity, and remove any temporary `lan-in:`
+                                    // placeholder entry (H-01, M-03).
+                                    if mi_core::config::is_pc_device_type(ep.device_type) {
+                                        let placeholder_inst = format!("lan-in:{}", ep.ip);
+                                        if placeholder_inst != ep.instance {
+                                            devices_by_instance.remove(&placeholder_inst);
+                                            device_last_seen.remove(&placeholder_inst);
+                                        }
+                                        if let Some(old_key) =
+                                            find_live_session_key_for_endpoint(&sessions, &ep)
+                                        {
+                                            let new_key = (ep.ip, ep.port);
+                                            let key_changed = old_key != new_key;
+                                            let identity_changed = sessions
+                                                .get(&old_key)
+                                                .is_some_and(|peer| {
+                                                    let cur = lock_unpoisoned(&peer.peer_identity);
+                                                    cur.0 != ep.instance || cur.1 != ep.name
+                                                });
+                                            if key_changed {
+                                                if let Some(mut peer) = sessions.remove(&old_key) {
+                                                    if identity_changed {
+                                                        let mut id =
+                                                            lock_unpoisoned(&peer.peer_identity);
+                                                        *id = (ep.instance.clone(), ep.name.clone());
+                                                    }
+                                                    peer.endpoint = ep.clone();
+                                                    promote_cb_peer_key(
+                                                        &cb_state.peers,
+                                                        &peer.live_key,
+                                                        old_key,
+                                                        new_key,
+                                                    );
+                                                    sessions.insert(new_key, peer);
+                                                }
+                                            } else if let Some(peer) = sessions.get_mut(&old_key) {
+                                                if identity_changed {
+                                                    let mut id =
+                                                        lock_unpoisoned(&peer.peer_identity);
+                                                    *id = (ep.instance.clone(), ep.name.clone());
+                                                }
+                                                peer.endpoint = ep.clone();
+                                            }
+                                            // Only wake clipboard tasks / rebroadcast when the
+                                            // session key or peer identity actually changed (R-01).
+                                            if identity_changed {
+                                                clip_policy_tx.send_modify(|_| {});
+                                            }
+                                            if key_changed || identity_changed {
+                                                broadcast_connected(&sessions, &emit);
+                                            }
+                                        }
+                                    }
                                     broadcast_devices(&devices_by_instance, &emit);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
@@ -1884,9 +2253,10 @@ where
                                 MdnsEvent::Removed { instance } => {
                                     if let Some(removed) = devices_by_instance.remove(&instance) {
                                         let key = (removed.ip, removed.port);
-                                        let is_connected = sessions
-                                            .get(&key)
-                                            .is_some_and(|p| !p.session.is_closed());
+                                        let is_connected = find_live_session_key_for_endpoint(
+                                            &sessions, &removed,
+                                        )
+                                        .is_some();
                                         if is_connected {
                                             tracing::debug!(
                                                 "ignoring transient mDNS goodbye for active peer {} ({})",
@@ -1938,7 +2308,10 @@ where
                                         // the next mDNS rediscovery. Everything else is reset.
                                         devices_by_instance.retain(|_, ep| {
                                             new_ips.contains(&ep.local_ip)
-                                                && sessions.contains_key(&(ep.ip, ep.port))
+                                                && find_live_session_key_for_endpoint(
+                                                    &sessions, ep,
+                                                )
+                                                .is_some()
                                         });
                                         device_last_seen.retain(|instance, _| {
                                             devices_by_instance.contains_key(instance)
@@ -1978,6 +2351,56 @@ where
                                     } else {
                                         broadcast_connected(&sessions, &emit);
                                     }
+                                    // Rebind the per-interface LAN PC listener when physical
+                                    // LAN IPs change so outbound KCP replies always stay bound
+                                    // to active physical NICs via `IP_UNICAST_IF` (M-04).
+                                    if !new_ips.is_empty()
+                                        && !p2p_busy
+                                        && !has_direct
+                                        && service_running
+                                        && lock_unpoisoned(&cfg).lan_pc_transfer_enabled
+                                        && let Some((_, acc)) = &active_account
+                                        && lan_listener
+                                            .as_ref()
+                                            .is_none_or(|l| !l.matches_ips(&new_ips))
+                                    {
+                                        lan_listener = None;
+                                        match mi_core::transport::lan::LanListener::bind(
+                                            Ipv4Addr::UNSPECIFIED,
+                                            0,
+                                        )
+                                        .await
+                                        {
+                                            Ok(listener) => {
+                                                let port = listener.local_port();
+                                                let dev_name =
+                                                    lock_unpoisoned(&cfg).device_name.clone();
+                                                mdns_watcher.set_advertisement(Some(
+                                                    build_mdns_advertisement_on_port(
+                                                        acc, &dev_name, port,
+                                                    ),
+                                                ));
+                                                lan_listener = Some(listener);
+                                                emit(DaemonEvent::LanPcStatus {
+                                                    listening_port: Some(port),
+                                                    advertising: true,
+                                                });
+                                                emit(DaemonEvent::Log(format!(
+                                                    "网络接口变更，局域网 PC 互传监听已重新绑定物理网卡（UDP 端口 {port}）。"
+                                                )));
+                                            }
+                                            Err(err) => {
+                                                mdns_watcher.set_advertisement(None);
+                                                emit(DaemonEvent::LanPcStatus {
+                                                    listening_port: None,
+                                                    advertising: false,
+                                                });
+                                                tracing::warn!(
+                                                    "网络变更后重新绑定局域网 PC 互传监听失败: {err:#}"
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2009,9 +2432,10 @@ where
                                 .iter()
                                 .filter(|(inst, seen)| {
                                     now.saturating_duration_since(**seen) >= DEVICE_TTL
-                                        && devices_by_instance
-                                            .get(*inst)
-                                            .is_none_or(|ep| !sessions.contains_key(&(ep.ip, ep.port)))
+                                        && devices_by_instance.get(*inst).is_none_or(|ep| {
+                                            find_live_session_key_for_endpoint(&sessions, ep)
+                                                .is_none()
+                                        })
                                 })
                                 .map(|(inst, _)| inst.clone())
                                 .collect();
@@ -2198,7 +2622,12 @@ where
                                     cb_state.reset_baseline();
                                     connecting.clear();
                                     connect_backoff.clear();
+                                    lan_listener = None;
                                     mdns_watcher.set_advertisement(None);
+                                    emit(DaemonEvent::LanPcStatus {
+                                        listening_port: None,
+                                        advertising: false,
+                                    });
                                     // Remove the account that would auto-online
                                     // on next startup: normally the in-memory
                                     // active account, but if loading it failed
@@ -2288,9 +2717,16 @@ where
                                     connect_backoff.clear();
                                     if devices_by_instance.is_empty() {
                                         let found = discovery::discover_all(Duration::from_millis(1800)).await.unwrap_or_default();
+                                        let lan_pc_enabled =
+                                            lock_unpoisoned(&cfg).lan_pc_transfer_enabled;
                                         let now = Instant::now();
                                         for ep in found {
                                             if ep.ip.octets()[..3] == [192, 168, 49] {
+                                                continue;
+                                            }
+                                            if mi_core::config::is_pc_device_type(ep.device_type)
+                                                && !lan_pc_enabled
+                                            {
                                                 continue;
                                             }
                                             if !devices_by_instance.contains_key(&ep.instance)
@@ -2366,11 +2802,11 @@ where
                                     }
                                     let send_epoch = account_epoch;
                                     let epoch_check = account_epoch_shared.clone();
-                                    let key = (ep.ip, ep.port);
-                                    let cached_live = sessions
-                                        .get(&key)
-                                        .filter(|p| !p.session.is_closed())
-                                        .map(|p| p.session.clone());
+                                    let cached_live = find_live_session_key_for_endpoint(
+                                        &sessions, &ep,
+                                    )
+                                    .and_then(|k| sessions.get(&k))
+                                    .map(|p| p.session.clone());
                                     let device_name = lock_unpoisoned(&cfg).device_name.clone();
                                     let cfg_s = cfg.clone();
                                     let emit_s = emit.clone();
@@ -2623,25 +3059,14 @@ where
                                         shell_changed,
                                         re_enabled_sync,
                                         high_speed_now,
-                                        sync_change,
+                                        clip_policy_change,
+                                        lan_pc_now,
                                         device_name_change,
                                     ) = {
-                                        // Disk-owned fields (`update_source`,
-                                        // `send_success_count`,
-                                        // `star_prompt_dismissed`) are written
-                                        // straight to disk by other processes
-                                        // without notifying the daemon; neither
-                                        // `new_cfg` nor the daemon memory can be
-                                        // trusted for them. Re-read disk (outside
-                                        // the cfg lock) and merge monotonically:
-                                        // `count = max(disk, mem)`,
-                                        // `dismissed = disk || mem`. The cfg
-                                        // writer re-merges right before
-                                        // persisting to close the race with a
-                                        // concurrent direct-to-disk write.
                                         let disk = read_disk_config();
                                         let mut g = lock_unpoisoned(&cfg);
                                         let prev_sync = g.clipboard_sync_enabled;
+                                        let prev_policy = ClipboardSyncPolicy::from_config(&g);
                                         let prev_device_name = g.device_name.clone();
                                         let clean = sanitize_updated_config(new_cfg, &g);
                                         let mut clean = merge_disk_config_fields(
@@ -2660,9 +3085,10 @@ where
                                             clean.clipboard_sync_enabled,
                                         );
                                         let hs = clean.high_speed_transfer;
-                                        let sync_change = (prev_sync
-                                            != clean.clipboard_sync_enabled)
-                                            .then_some(clean.clipboard_sync_enabled);
+                                        let next_policy = ClipboardSyncPolicy::from_config(&clean);
+                                        let policy_change =
+                                            (prev_policy != next_policy).then_some(next_policy);
+                                        let lan_pc = clean.lan_pc_transfer_enabled;
                                         let device_name_change = (prev_device_name
                                             != clean.device_name)
                                             .then(|| {
@@ -2673,26 +3099,130 @@ where
                                             Ordering::Release,
                                         );
                                         *g = clean;
-                                        (a, s, re_sync, hs, sync_change, device_name_change)
+                                        (
+                                            a,
+                                            s,
+                                            re_sync,
+                                            hs,
+                                            policy_change,
+                                            lan_pc,
+                                            device_name_change,
+                                        )
                                     };
                                     for peer in sessions.values() {
-                                        peer.session.set_prefer_p2p_upgrade(high_speed_now);
+                                        if !mi_core::config::is_pc_device_type(peer.endpoint.device_type) {
+                                            peer.session.set_prefer_p2p_upgrade(high_speed_now);
+                                        }
                                     }
                                     // Wake per-peer clipboard tasks so disabling sync
-                                    // closes their channels (and enabling reopens
-                                    // them) without waiting for a reconnect.
-                                    if let Some(enabled) = sync_change {
-                                        let _ = clip_enabled_tx.send(enabled);
+                                    // or changing targeted peer selection closes/reopens
+                                    // channels immediately without waiting for reconnect.
+                                    if let Some(policy) = clip_policy_change {
+                                        let _ = clip_policy_tx.send(policy);
                                     }
                                     if re_enabled_sync {
                                         cb_state.reset_baseline();
                                     }
-                                    if let Some((prev_name, next_name)) = device_name_change {
+                                    // Reconcile LAN PC-to-PC listener & mDNS advertisement.
+                                    if lan_pc_now && service_running {
                                         if let Some((_, acc)) = &active_account {
-                                            mdns_watcher.set_advertisement(Some(
-                                                build_mdns_advertisement(acc, &next_name),
+                                            if lan_listener.is_none() {
+                                                match mi_core::transport::lan::LanListener::bind(
+                                                    Ipv4Addr::UNSPECIFIED,
+                                                    0,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(listener) => {
+                                                        let port = listener.local_port();
+                                                        let dev_name =
+                                                            lock_unpoisoned(&cfg).device_name.clone();
+                                                        mdns_watcher.set_advertisement(Some(
+                                                            build_mdns_advertisement_on_port(
+                                                                acc, &dev_name, port,
+                                                            ),
+                                                        ));
+                                                        lan_listener = Some(listener);
+                                                        emit(DaemonEvent::LanPcStatus {
+                                                            listening_port: Some(port),
+                                                            advertising: true,
+                                                        });
+                                                        emit(DaemonEvent::Log(format!(
+                                                            "局域网 PC 互传已开启：UDP 端口 {port} 监听中并已广播本机。"
+                                                        )));
+                                                        mdns_watcher.refresh();
+                                                    }
+                                                    Err(err) => {
+                                                        tracing::warn!(
+                                                            "启动局域网 PC 互传监听失败: {err:#}"
+                                                        );
+                                                        emit(DaemonEvent::Log(format!(
+                                                            "局域网 PC 互传启动失败：{err:#}"
+                                                        )));
+                                                    }
+                                                }
+                                            } else if let (Some(listener), Some((_, next_name))) =
+                                                (&lan_listener, &device_name_change)
+                                            {
+                                                mdns_watcher.set_advertisement(Some(
+                                                    build_mdns_advertisement_on_port(
+                                                        acc,
+                                                        next_name,
+                                                        listener.local_port(),
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    } else if !lan_pc_now {
+                                        let had_listener = lan_listener.take().is_some();
+                                        if had_listener {
+                                            mdns_watcher.set_advertisement(None);
+                                            emit(DaemonEvent::LanPcStatus {
+                                                listening_port: None,
+                                                advertising: false,
+                                            });
+                                            emit(DaemonEvent::Log(
+                                                "局域网 PC 互传已关闭，已停止入站监听并发送 mDNS Goodbye。".into(),
                                             ));
                                         }
+                                        // Remove discovered PC endpoints and close PC sessions.
+                                        let pc_instances: Vec<String> = devices_by_instance
+                                            .iter()
+                                            .filter(|(_, d)| {
+                                                mi_core::config::is_pc_device_type(d.device_type)
+                                            })
+                                            .map(|(k, _)| k.clone())
+                                            .collect();
+                                        if !pc_instances.is_empty() {
+                                            for inst in pc_instances {
+                                                devices_by_instance.remove(&inst);
+                                                device_last_seen.remove(&inst);
+                                            }
+                                            broadcast_devices(&devices_by_instance, &emit);
+                                        }
+                                        let pc_keys: Vec<PeerKey> = sessions
+                                            .iter()
+                                            .filter(|(_, p)| {
+                                                mi_core::config::is_pc_device_type(
+                                                    p.endpoint.device_type,
+                                                )
+                                            })
+                                            .map(|(&k, _)| k)
+                                            .collect();
+                                        if !pc_keys.is_empty() {
+                                            for k in pc_keys {
+                                                if let Some(peer) = sessions.remove(&k) {
+                                                    let s = peer.abort_workers();
+                                                    lock_unpoisoned(&cb_state.peers).remove(&k);
+                                                    tokio::spawn(async move {
+                                                        let _ = s.close().await;
+                                                    });
+                                                }
+                                            }
+                                            broadcast_connected(&sessions, &emit);
+                                        }
+                                    }
+                                    if let Some((prev_name, next_name)) = device_name_change {
                                         tracing::info!(
                                             "本机设备名称已更新：{prev_name} -> {next_name}；触发设备刷新（已连接会话不断开，新名称将在下次连接或重新发现时生效）"
                                         );
@@ -2748,6 +3278,38 @@ where
                                         mdns_watcher.refresh();
                                     }
                                     if let Some((_, acc)) = &active_account {
+                                        if lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {
+                                            match mi_core::transport::lan::LanListener::bind(
+                                                Ipv4Addr::UNSPECIFIED,
+                                                0,
+                                            )
+                                            .await
+                                            {
+                                                Ok(listener) => {
+                                                    let port = listener.local_port();
+                                                    let dev_name =
+                                                        lock_unpoisoned(&cfg).device_name.clone();
+                                                    mdns_watcher.set_advertisement(Some(
+                                                        build_mdns_advertisement_on_port(
+                                                            acc, &dev_name, port,
+                                                        ),
+                                                    ));
+                                                    lan_listener = Some(listener);
+                                                    emit(DaemonEvent::LanPcStatus {
+                                                        listening_port: Some(port),
+                                                        advertising: true,
+                                                    });
+                                                    emit(DaemonEvent::Log(format!(
+                                                        "局域网 PC 互传监听已启动（UDP 端口 {port}），已广播本机服务。"
+                                                    )));
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        "启动局域网 PC 互传监听失败: {err:#}"
+                                                    );
+                                                }
+                                            }
+                                        }
                                         let unique: BTreeMap<PeerKey, DeviceEndpoint> = devices_by_instance
                                             .values()
                                             .map(|e| ((e.ip, e.port), e.clone()))
@@ -2767,6 +3329,7 @@ where
                                     for h in active_send_aborts.drain(..) {
                                         h.abort();
                                     }
+                                    drop(lan_listener.take());
                                     mdns_watcher.shutdown();
                                     let keys: Vec<PeerKey> = sessions.keys().copied().collect();
                                     for key in keys {
@@ -2837,22 +3400,24 @@ pub fn expand_send_paths(inputs: Vec<PathBuf>) -> Vec<PathBuf> {
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_peer_workers<F>(
-    key: PeerKey,
+    live_key: Arc<Mutex<PeerKey>>,
     local_ip: Ipv4Addr,
     session: &Session,
-    peer_label: String,
+    peer_identity: Arc<Mutex<(String, String)>>,
     device_name: String,
     cfg: Arc<Mutex<AppConfig>>,
     auto_accept_flag: Arc<AtomicBool>,
     account_epoch_shared: Arc<AtomicU64>,
     cb_state: SharedClipboardState,
-    clip_enabled_rx: tokio::sync::watch::Receiver<bool>,
+    clip_policy_rx: tokio::sync::watch::Receiver<ClipboardSyncPolicy>,
     confirm_offer: Option<PeerConfirmOfferFn>,
     emit: F,
 ) -> (SupervisedTask, SupervisedTask)
 where
     F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
 {
+    let peer_label = lock_unpoisoned(&peer_identity).1.clone();
+    let peer_ip = lock_unpoisoned(&live_key).0;
     // 1. Per-device MiShare receive loop.
     let mishare = MiShare::new(session.clone(), device_name);
     let sess_r = session.clone();
@@ -2870,7 +3435,7 @@ where
         let peer_r = peer_r.clone();
         let confirm_r = confirm_r.clone();
         let local_ip_r = local_ip;
-        let peer_ip_r = key.0;
+        let peer_ip_r = peer_ip;
         async move {
             let dir_label = format!("来自 {peer_r}");
             loop {
@@ -2997,90 +3562,92 @@ where
     // watcher cannot broadcast to this peer.
     let peer_epoch = account_epoch_shared.load(Ordering::Acquire);
     let sess_cb = session.clone();
-    let peer_cb = peer_label.clone();
+    let live_key_cb = live_key;
+    let peer_id_cb = peer_identity;
     let cb_state_cb = cb_state.clone();
     let cfg_cb = cfg.clone();
     let epoch_cb = account_epoch_shared;
     let emit_cb = emit.clone();
-    let clip_rx_cb = clip_enabled_rx;
+    let clip_rx_cb = clip_policy_rx;
     let cb_task = spawn_supervised("clipboard-peer", false, emit.clone(), move || {
         let sess_cb = sess_cb.clone();
-        let peer_label = peer_cb.clone();
+        let live_key = live_key_cb.clone();
+        let peer_id = peer_id_cb.clone();
         let cb_state = cb_state_cb.clone();
         let cfg = cfg_cb.clone();
         let epoch_cb = epoch_cb.clone();
         let emit = emit_cb.clone();
-        let mut clip_enabled_rx = clip_rx_cb.clone();
+        let mut clip_policy_rx = clip_rx_cb.clone();
         async move {
             let sess_gone = sess_cb.clone();
             let epoch_gone = epoch_cb.clone();
-            run_clip_peer_lifecycle(
-                &mut clip_enabled_rx,
+            let peer_id_allow = peer_id.clone();
+            run_clip_peer_lifecycle_with_policy(
+                &mut clip_policy_rx,
+                move |policy| {
+                    let (inst, name) = lock_unpoisoned(&peer_id_allow).clone();
+                    policy.allows(&inst, &name)
+                },
                 move || {
                     sess_gone.is_closed() || epoch_gone.load(Ordering::Acquire) != peer_epoch
                 },
                 Duration::from_secs(1),
-                move |mut clip_enabled_rx| {
+                move |mut clip_policy_rx| {
                     let sess_cb = sess_cb.clone();
-                    let peer_label = peer_label.clone();
+                    let live_key = live_key.clone();
+                    let peer_id = peer_id.clone();
                     let cb_state = cb_state.clone();
                     let cfg = cfg.clone();
                     let epoch_cb = epoch_cb.clone();
                     let emit = emit.clone();
                     async move {
+                        let current_identity = || lock_unpoisoned(&peer_id).clone();
+                        let (_, peer_label) = current_identity();
                         let Ok(cb) = Clipboard::open_with_cache(&sess_cb, &cb_state.cache_dir).await else {
-                            // Not fatal: keep the task alive so that enabling
-                            // cross-device clipboard on the peer and toggling
-                            // sync off→on here retries the open, instead of
-                            // requiring a device reconnect. `WaitForToggle`
-                            // (not `Disabled`) because sync is still on and an
-                            // immediate reopen would busy-loop.
                             emit(DaemonEvent::Log(format!(
                                 "剪贴板通道未就绪 ({peer_label})，请确认对端已开启跨设备剪贴板；开启后将本机剪贴板同步关闭再打开即可重试。"
                             )));
                             return ClipPeerOutcome::WaitForToggle;
                         };
-                        // Sync may have been turned off (or the session/epoch may have moved
-                        // on) while `open_with_cache` was activating the channel. Close what
-                        // was just opened instead of registering a peer nobody should use;
-                        // `close` sends `set_clipboard_active(false)` to the phone.
                         if sess_cb.is_closed() || epoch_cb.load(Ordering::Acquire) != peer_epoch {
                             let _ = cb.close().await;
                             return ClipPeerOutcome::Ended;
                         }
-                        if !*clip_enabled_rx.borrow() {
-                            let _ = cb.close().await;
-                            return ClipPeerOutcome::Disabled;
+                        {
+                            let (inst, name) = current_identity();
+                            if !clip_policy_rx.borrow().allows(&inst, &name) {
+                                let _ = cb.close().await;
+                                return ClipPeerOutcome::Disabled;
+                            }
                         }
                         let peer_gen = NEXT_CLIP_PEER_GEN.fetch_add(1, Ordering::Relaxed);
-                        lock_unpoisoned(&cb_state.peers)
-                            .insert(key, (peer_gen, peer_label.clone(), cb.clone()));
+                        insert_cb_peer_under_live_key(
+                            &cb_state.peers,
+                            &live_key,
+                            (peer_gen, peer_id.clone(), cb.clone()),
+                        );
                         let _peer_guard = PeerClipboardGuard {
                             peers: cb_state.peers.clone(),
-                            key,
                             peer_gen,
                         };
                         emit(DaemonEvent::Log(format!(
                             "跨设备剪贴板通道已连接：{peer_label}"
                         )));
 
-                        // Fresh subscription for every enabled period: `open_with_cache`
-                        // creates a new contents broadcast channel, so nothing fetched before
-                        // a disable can replay into a later re-enable.
                         let mut incoming = cb.subscribe();
                         let mut outcome = ClipPeerOutcome::Ended;
                         loop {
                             let content = tokio::select! {
-                                res = clip_enabled_rx.changed() => {
+                                res = clip_policy_rx.changed() => {
                                     if res.is_err() {
                                         outcome = ClipPeerOutcome::SenderGone;
                                         break;
                                     }
-                                    if !*clip_enabled_rx.borrow() {
+                                    let (inst, name) = current_identity();
+                                    if !clip_policy_rx.borrow().allows(&inst, &name) {
                                         outcome = ClipPeerOutcome::Disabled;
                                         break;
                                     }
-                                    // Disabled and re-enabled while we were busy: stay open.
                                     continue;
                                 }
                                 recv = incoming.recv() => match recv {
@@ -3097,7 +3664,8 @@ where
                             if sess_cb.is_closed() || epoch_cb.load(Ordering::Acquire) != peer_epoch {
                                 break;
                             }
-                            if !*clip_enabled_rx.borrow() {
+                            let (peer_inst, peer_label) = current_identity();
+                            if !clip_policy_rx.borrow().allows(&peer_inst, &peer_label) {
                                 outcome = ClipPeerOutcome::Disabled;
                                 break;
                             }
@@ -3113,6 +3681,8 @@ where
                                 let text_for_cb = text.clone();
                                 let epoch_cb_w = epoch_cb.clone();
                                 let cfg_w = cfg.clone();
+                                let peer_inst_w = peer_inst.clone();
+                                let peer_lbl_w = peer_label.clone();
                                 let _in_flight = InFlightWriteGuard::new(
                                     cb_state.in_flight_writes.clone(),
                                     cb_state.write_gen.clone(),
@@ -3121,7 +3691,8 @@ where
                                     let mut attempt = 0u8;
                                     loop {
                                         if epoch_cb_w.load(Ordering::Acquire) != peer_epoch
-                                            || !lock_unpoisoned(&cfg_w).clipboard_sync_enabled
+                                            || !lock_unpoisoned(&cfg_w)
+                                                .clipboard_allows_peer(&peer_inst_w, &peer_lbl_w)
                                         {
                                             return ClipWriteOutcome::Cancelled;
                                         }
@@ -3171,7 +3742,7 @@ where
                                 if epoch_cb.load(Ordering::Acquire) != peer_epoch {
                                     break;
                                 }
-                                if !*clip_enabled_rx.borrow() {
+                                if !clip_policy_rx.borrow().allows(&peer_inst, &peer_label) {
                                     outcome = ClipPeerOutcome::Disabled;
                                     break;
                                 }
@@ -3235,12 +3806,14 @@ where
                                 if epoch_cb.load(Ordering::Acquire) != peer_epoch {
                                     break;
                                 }
-                                if !*clip_enabled_rx.borrow() {
+                                if !clip_policy_rx.borrow().allows(&peer_inst, &peer_label) {
                                     outcome = ClipPeerOutcome::Disabled;
                                     break;
                                 }
                                 let epoch_cb_w = epoch_cb.clone();
                                 let cfg_w = cfg.clone();
+                                let peer_inst_w = peer_inst.clone();
+                                let peer_lbl_w = peer_label.clone();
                                 let _in_flight = InFlightWriteGuard::new(
                                     cb_state.in_flight_writes.clone(),
                                     cb_state.write_gen.clone(),
@@ -3249,7 +3822,8 @@ where
                                     let mut attempt = 0u8;
                                     loop {
                                         if epoch_cb_w.load(Ordering::Acquire) != peer_epoch
-                                            || !lock_unpoisoned(&cfg_w).clipboard_sync_enabled
+                                            || !lock_unpoisoned(&cfg_w)
+                                                .clipboard_allows_peer(&peer_inst_w, &peer_lbl_w)
                                         {
                                             return ClipWriteOutcome::Cancelled;
                                         }
@@ -3307,7 +3881,7 @@ where
                                 if epoch_cb.load(Ordering::Acquire) != peer_epoch {
                                     break;
                                 }
-                                if !*clip_enabled_rx.borrow() {
+                                if !clip_policy_rx.borrow().allows(&peer_inst, &peer_label) {
                                     outcome = ClipPeerOutcome::Disabled;
                                     break;
                                 }
@@ -3430,9 +4004,12 @@ async fn central_clipboard_watcher_loop<F>(
         }
         let start_write_gen = cb_state.write_gen.load(Ordering::Acquire);
         let watch_epoch = account_epoch_shared.load(Ordering::Acquire);
-        let targets: Vec<(String, Clipboard)> = lock_unpoisoned(&cb_state.peers)
+        let targets: Vec<(String, String, Clipboard)> = lock_unpoisoned(&cb_state.peers)
             .values()
-            .map(|(_, name, cb)| (name.clone(), cb.clone()))
+            .map(|(_, peer_id, cb)| {
+                let (inst, name) = lock_unpoisoned(peer_id).clone();
+                (inst, name, cb.clone())
+            })
             .collect();
         if targets.is_empty() {
             // Keep baseline tracking fresh while no peer is attached so items
@@ -3549,13 +4126,15 @@ async fn central_clipboard_watcher_loop<F>(
                 let changed = { *lock_unpoisoned(&cb_state.last_text) != txt };
                 if changed {
                     let mut sent_names = Vec::new();
-                    for (name, cb) in &targets {
+                    for (inst, name, cb) in &targets {
                         if account_epoch_shared.load(Ordering::Acquire) != watch_epoch
-                            || !lock_unpoisoned(&cfg).clipboard_sync_enabled
                             || cb_state.in_flight_writes.load(Ordering::Acquire) > 0
                             || cb_state.write_gen.load(Ordering::Acquire) != start_write_gen
                         {
                             break;
+                        }
+                        if !lock_unpoisoned(&cfg).clipboard_allows_peer(inst, name) {
+                            continue;
                         }
                         if cb.send_text(&txt).await.is_ok() {
                             sent_names.push(name.clone());
@@ -3642,13 +4221,15 @@ async fn central_clipboard_watcher_loop<F>(
                 .flatten();
                 if let Some((tmp, byte_len)) = saved {
                     let mut sent_names = Vec::new();
-                    for (name, cb) in &targets {
+                    for (inst, name, cb) in &targets {
                         if account_epoch_shared.load(Ordering::Acquire) != watch_epoch
-                            || !lock_unpoisoned(&cfg).clipboard_sync_enabled
                             || cb_state.in_flight_writes.load(Ordering::Acquire) > 0
                             || cb_state.write_gen.load(Ordering::Acquire) != start_write_gen
                         {
                             break;
+                        }
+                        if !lock_unpoisoned(&cfg).clipboard_allows_peer(inst, name) {
+                            continue;
                         }
                         if cb
                             .publish(&ClipboardContent {
@@ -4883,5 +5464,135 @@ mod tests {
         let tcp_hint = append_inbound_timeout_hint(MIEXPRESS_TCP_CONNECT_TIMEOUT, false, false);
         assert!(tcp_hint.contains("入站 TCP"));
         assert!(tcp_hint.contains("AP 隔离"));
+    }
+
+    #[test]
+    fn pc_tie_breaker_strips_mdns_suffix_for_equal_short_id() {
+        let ip_a = Ipv4Addr::new(192, 168, 1, 10);
+        let ip_b = Ipv4Addr::new(192, 168, 1, 20);
+        // Same short_id with full mDNS suffix on peer must fall back to IP order (L-02).
+        assert!(should_initiate_pc_connection(
+            "mihc-abcd1234",
+            "mihc-abcd1234._lyra-mdns._udp.local.",
+            ip_a,
+            ip_b,
+        ));
+        assert!(!should_initiate_pc_connection(
+            "mihc-abcd1234",
+            "mihc-abcd1234._lyra-mdns._udp.local.",
+            ip_b,
+            ip_a,
+        ));
+        // Distinct short_ids compare lexicographically regardless of suffix.
+        assert!(should_initiate_pc_connection(
+            "mihc-0001",
+            "mihc-0002._lyra-mdns._udp.local.",
+            ip_b,
+            ip_a,
+        ));
+        assert!(!should_initiate_pc_connection(
+            "mihc-0002",
+            "mihc-0001._lyra-mdns._udp.local.",
+            ip_a,
+            ip_b,
+        ));
+    }
+
+    #[tokio::test]
+    async fn clip_wait_for_toggle_ignores_unrelated_allowlist_edits() {
+        let initial = ClipboardSyncPolicy {
+            enabled: true,
+            mode: mi_core::ClipboardSyncMode::AllowList,
+            targets: vec!["peer-a".into()],
+        };
+        let (tx, mut rx) = tokio::sync::watch::channel(initial);
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_c = opens.clone();
+        let gone = Arc::new(AtomicBool::new(false));
+        let gone_c = gone.clone();
+
+        let task = tokio::spawn(async move {
+            run_clip_peer_lifecycle_with_policy(
+                &mut rx,
+                |p| p.allows("peer-a", "Peer A"),
+                move || gone_c.load(Ordering::Acquire),
+                Duration::from_millis(20),
+                move |_| {
+                    let n = opens_c.fetch_add(1, Ordering::AcqRel);
+                    async move {
+                        if n == 0 {
+                            ClipPeerOutcome::WaitForToggle
+                        } else {
+                            ClipPeerOutcome::Ended
+                        }
+                    }
+                },
+            )
+            .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+
+        // Adding an unrelated peer ("peer-b") must NOT wake peer-a out of WaitForToggle (L-01).
+        tx.send(ClipboardSyncPolicy {
+            enabled: true,
+            mode: mi_core::ClipboardSyncMode::AllowList,
+            targets: vec!["peer-a".into(), "peer-b".into()],
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+
+        // Toggling peer-a off then back on MUST trigger a retry.
+        tx.send(ClipboardSyncPolicy {
+            enabled: true,
+            mode: mi_core::ClipboardSyncMode::AllowList,
+            targets: vec!["peer-b".into()],
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        tx.send(ClipboardSyncPolicy {
+            enabled: true,
+            mode: mi_core::ClipboardSyncMode::AllowList,
+            targets: vec!["peer-a".into(), "peer-b".into()],
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("lifecycle task must exit on Ended")
+            .unwrap();
+        assert_eq!(opens.load(Ordering::Acquire), 2);
+        gone.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn cb_peer_key_promotion_covers_pre_and_post_registration() {
+        let old_key: PeerKey = (Ipv4Addr::new(192, 168, 1, 50), 54321);
+        let new_key: PeerKey = (Ipv4Addr::new(192, 168, 1, 50), 39000);
+
+        // Case 1: Clipboard opened BEFORE mDNS key promotion — entry migrates to `new_key`.
+        let cb_peers: Mutex<BTreeMap<PeerKey, u64>> = Mutex::new(BTreeMap::new());
+        let live_key = Mutex::new(old_key);
+        assert_eq!(
+            insert_cb_peer_under_live_key(&cb_peers, &live_key, 1),
+            old_key
+        );
+        promote_cb_peer_key(&cb_peers, &live_key, old_key, new_key);
+        assert_eq!(*lock_unpoisoned(&live_key), new_key);
+        assert!(lock_unpoisoned(&cb_peers).get(&old_key).is_none());
+        assert_eq!(lock_unpoisoned(&cb_peers).remove(&new_key), Some(1));
+
+        // Case 2: mDNS key promotion happens BEFORE delayed clipboard open (R-01) —
+        // subsequent insert writes under `new_key` so disconnect `remove(&new_key)` matches.
+        let cb_peers2: Mutex<BTreeMap<PeerKey, u64>> = Mutex::new(BTreeMap::new());
+        let live_key2 = Mutex::new(old_key);
+        promote_cb_peer_key(&cb_peers2, &live_key2, old_key, new_key);
+        assert_eq!(
+            insert_cb_peer_under_live_key(&cb_peers2, &live_key2, 2),
+            new_key
+        );
+        assert!(lock_unpoisoned(&cb_peers2).get(&old_key).is_none());
+        assert_eq!(lock_unpoisoned(&cb_peers2).remove(&new_key), Some(2));
     }
 }

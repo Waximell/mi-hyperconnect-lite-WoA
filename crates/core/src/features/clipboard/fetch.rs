@@ -352,14 +352,28 @@ async fn fetch_files(
             result = channel_file::receive_file_limited(channel, incoming, &destination, TIMEOUT, Some(max_bytes)) => {
                 result.with_context(|| format!("UniversalClipboard file receive sequence={} item={item}", metadata.sequence))
             }
-            failure = receive_message(&mut failed_rx, KIND_FILE_FAILURE) => {
-                match failure {
-                    Ok(env) => {
-                        let f = env.file_failure.unwrap_or_default();
-                        Err(anyhow::anyhow!("phone rejected clipboard file content request: status={}", f.status()))
+            failure = async {
+                // Wait indefinitely for an explicit `KIND_FILE_FAILURE` control message
+                // while file chunks stream; per-chunk idle timeout and channel closure
+                // are enforced by `receive_file_limited` above (M-09).
+                loop {
+                    match failed_rx.recv().await {
+                        Ok(ChannelEvent::Data(payload)) => {
+                            if let Ok(env) = ClipboardEnvelope::decode(payload.as_slice())
+                                && env.kind == Some(KIND_FILE_FAILURE)
+                            {
+                                break env;
+                            }
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            std::future::pending::<ClipboardEnvelope>().await;
+                        }
                     }
-                    Err(err) => Err(err),
                 }
+            } => {
+                let f = failure.file_failure.unwrap_or_default();
+                Err(anyhow::anyhow!("phone rejected clipboard file content request: status={}", f.status()))
             }
         };
         let received = match received_res {

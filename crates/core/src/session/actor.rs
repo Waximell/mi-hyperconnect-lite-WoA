@@ -255,6 +255,7 @@ pub(super) struct PhysicalActor {
     upgrade: Option<PendingPhysical>,
     commands: mpsc::Receiver<Command>,
     connections: BTreeMap<u32, LogicalConnection>,
+    inbound: bool,
     physical_ready: bool,
     ready: Option<oneshot::Sender<Result<()>>>,
     own_device: crate::protocol::messages::device::NetworkDevice,
@@ -301,6 +302,7 @@ impl PhysicalActor {
             upgrade: None,
             commands,
             connections: BTreeMap::new(),
+            inbound: false,
             physical_ready: false,
             ready: Some(ready),
             own_device,
@@ -325,6 +327,10 @@ impl PhysicalActor {
             last_mesh_clamp_count: crate::protocol::wire::mesh_clamp_count(),
         })
     }
+    pub(super) fn set_inbound(&mut self, inbound: bool) {
+        self.inbound = inbound;
+    }
+
     pub(super) fn route_for(&self, physical: u8) -> (Ipv4Addr, Ipv4Addr) {
         if physical == 1
             && let Some(route) = self.secondary_route
@@ -391,18 +397,22 @@ impl PhysicalActor {
     }
 
     pub(super) async fn run(mut self) -> Result<()> {
-        self.phase("Physical device handshake");
-        self.transport.queue(
-            &physical_sync(
-                self.session.account(),
-                &self.session.inner.options.device_name,
-                self.session.account().device_type,
-                self.transport.medium(),
-                self.session.inner.options.wifi_capabilities.as_ref(),
-            )
-            .try_encode()?,
-        )?;
-        self.flush().await?;
+        if self.inbound {
+            self.phase("awaiting inbound Physical device handshake");
+        } else {
+            self.phase("Physical device handshake");
+            self.transport.queue(
+                &physical_sync(
+                    self.session.account(),
+                    &self.session.inner.options.device_name,
+                    self.session.account().device_type,
+                    self.transport.medium(),
+                    self.session.inner.options.wifi_capabilities.as_ref(),
+                )
+                .try_encode()?,
+            )?;
+            self.flush().await?;
+        }
         let mut last_heartbeat = Instant::now();
         // Persistent interval so continuous frame traffic can never starve
         // heartbeat, reap, closing, idle, or upgrade deadlines (DA-1).

@@ -1789,108 +1789,129 @@ mod imp {
     ) -> tokio::task::JoinHandle<()> {
         let mut events = session.events();
         let mut failed_fulls = std::collections::HashSet::<u32>::new();
+        let mut pending_offers = std::collections::VecDeque::<(u32, Vec<u8>)>::new();
         tokio::spawn(async move {
             loop {
-                let ev = tokio::select! {
-                    ev = events.recv() => ev,
-                    // Exit promptly if the actor panicked/aborted without emitting
-                    // `Disconnected` (this task holds a `Session` Arc, L-03).
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                        if session.is_closed() {
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                match ev {
-                    Ok(SessionEvent::LinkUpgradeFailed { full, .. }) => {
-                        failed_fulls.insert(full);
-                    }
-                    Ok(SessionEvent::LinkUpgrade {
-                        full,
-                        outgoing: false,
-                        frame,
-                        ..
-                    }) => {
-                        // Subscribe BEFORE draining so any `LinkUpgradeFailed` emitted
-                        // concurrently after drain returns `Empty` is captured in
-                        // `offer_events` (M-09).
-                        let offer_events = session.events();
-                        loop {
-                            match events.try_recv() {
-                                Ok(SessionEvent::LinkUpgradeFailed { full: f, .. }) => {
-                                    if failed_fulls.len() >= 256 {
-                                        failed_fulls.clear();
-                                    }
-                                    failed_fulls.insert(f);
-                                }
-                                Ok(SessionEvent::Disconnected(_))
-                                | Err(broadcast::error::TryRecvError::Closed) => {
-                                    return;
-                                }
-                                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                                Err(broadcast::error::TryRecvError::Empty) => break,
+                let (full, frame) = if let Some(queued) = pending_offers.pop_front() {
+                    queued
+                } else {
+                    let ev = tokio::select! {
+                        ev = events.recv() => ev,
+                        // Exit promptly if the actor panicked/aborted without emitting
+                        // `Disconnected` (this task holds a `Session` Arc, L-03).
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                            if session.is_closed() {
+                                break;
                             }
-                        }
-                        if failed_fulls.remove(&full) {
-                            tracing::debug!(
-                                "[p2p] session={} skipping already-failed queued offer full={full}",
-                                session.log_id()
-                            );
                             continue;
                         }
-                        match UpgradeOffer::decode(&frame) {
-                            Ok(Some(offer)) if offer.medium.is_p2p() => {
-                                let is_lan = session.link_kind() == Some(LinkKind::Lan);
-                                let prefer_p2p = session.prefer_p2p_upgrade();
-                                let hotspot_gw = is_lan
-                                    && prefer_p2p
-                                    && crate::discovery::is_peer_default_gateway(
-                                        session.local_ip(),
-                                        session.peer_ip(),
-                                    );
-                                if is_lan && (!prefer_p2p || hotspot_gw) {
-                                    tracing::info!(
-                                        "[p2p] session={} skipping inbound P2P offer full={full} (prefer_p2p={prefer_p2p}, hotspot_gw={hotspot_gw})",
-                                        session.log_id()
-                                    );
-                                    let _ = session.cancel_link_upgrade(full).await;
-                                    continue;
-                                }
-                                if let Err(err) = handle_offer(
-                                    &session,
-                                    full,
-                                    offer,
-                                    wlan_iface.clone(),
-                                    own_mac.clone(),
-                                    JOIN_TIMEOUT,
-                                    offer_events,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(
-                                        "[p2p] session={} inbound P2P upgrade failed full={full}: {err:#}",
-                                        session.log_id()
-                                    );
-                                    // Immediately cancel so the session falls back to LAN
-                                    // instead of stalling until the 24s/30s deadline (H-03).
-                                    let _ = session.cancel_link_upgrade(full).await;
-                                }
+                    };
+                    match ev {
+                        Ok(SessionEvent::LinkUpgradeFailed { full, .. }) => {
+                            if failed_fulls.len() >= 256 {
+                                failed_fulls.clear();
                             }
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::warn!(
-                                    "[p2p] session={} failed to decode LinkUpgrade offer full={full}: {err:#}",
-                                    session.log_id()
-                                );
-                                let _ = session.cancel_link_upgrade(full).await;
+                            failed_fulls.insert(full);
+                            continue;
+                        }
+                        Ok(SessionEvent::LinkUpgrade {
+                            full,
+                            outgoing: false,
+                            frame,
+                            ..
+                        }) => (full, frame),
+                        Ok(SessionEvent::Disconnected(_))
+                        | Err(broadcast::error::RecvError::Closed) => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        _ => continue,
+                    }
+                };
+                // Subscribe BEFORE draining so any `LinkUpgradeFailed` emitted
+                // concurrently after drain returns `Empty` is captured in
+                // `offer_events` (M-09). Preserve any concurrently queued inbound
+                // `LinkUpgrade` offers instead of silently dropping them (M-03).
+                let offer_events = session.events();
+                loop {
+                    match events.try_recv() {
+                        Ok(SessionEvent::LinkUpgradeFailed { full: f, .. }) => {
+                            if failed_fulls.len() >= 256 {
+                                failed_fulls.clear();
+                            }
+                            failed_fulls.insert(f);
+                        }
+                        Ok(SessionEvent::LinkUpgrade {
+                            full: q_full,
+                            outgoing: false,
+                            frame: q_frame,
+                            ..
+                        }) => {
+                            if pending_offers.len() < 16 {
+                                pending_offers.push_back((q_full, q_frame));
+                            } else {
+                                let _ = session.cancel_link_upgrade(q_full).await;
                             }
                         }
+                        Ok(SessionEvent::Disconnected(_))
+                        | Err(broadcast::error::TryRecvError::Closed) => {
+                            return;
+                        }
+                        Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::TryRecvError::Empty) => break,
                     }
-                    Ok(SessionEvent::Disconnected(_))
-                    | Err(broadcast::error::RecvError::Closed) => break,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    _ => {}
+                }
+                if failed_fulls.remove(&full) {
+                    tracing::debug!(
+                        "[p2p] session={} skipping already-failed queued offer full={full}",
+                        session.log_id()
+                    );
+                    continue;
+                }
+                match UpgradeOffer::decode(&frame) {
+                    Ok(Some(offer)) if offer.medium.is_p2p() => {
+                        let is_lan = session.link_kind() == Some(LinkKind::Lan);
+                        let prefer_p2p = session.prefer_p2p_upgrade();
+                        let hotspot_gw = is_lan
+                            && prefer_p2p
+                            && crate::discovery::is_peer_default_gateway(
+                                session.local_ip(),
+                                session.peer_ip(),
+                            );
+                        if is_lan && (!prefer_p2p || hotspot_gw) {
+                            tracing::info!(
+                                "[p2p] session={} skipping inbound P2P offer full={full} (prefer_p2p={prefer_p2p}, hotspot_gw={hotspot_gw})",
+                                session.log_id()
+                            );
+                            let _ = session.cancel_link_upgrade(full).await;
+                            continue;
+                        }
+                        if let Err(err) = handle_offer(
+                            &session,
+                            full,
+                            offer,
+                            wlan_iface.clone(),
+                            own_mac.clone(),
+                            JOIN_TIMEOUT,
+                            offer_events,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                "[p2p] session={} inbound P2P upgrade failed full={full}: {err:#}",
+                                session.log_id()
+                            );
+                            // Immediately cancel so the session falls back to LAN
+                            // instead of stalling until the 24s/30s deadline (H-03).
+                            let _ = session.cancel_link_upgrade(full).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            "[p2p] session={} failed to decode LinkUpgrade offer full={full}: {err:#}",
+                            session.log_id()
+                        );
+                        let _ = session.cancel_link_upgrade(full).await;
+                    }
                 }
             }
         })

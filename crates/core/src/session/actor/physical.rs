@@ -91,7 +91,11 @@ impl PhysicalActor {
         if connection.remote != 0 && self.physical_active(connection.physical) {
             let close = LogicalFrame {
                 local: connection.local,
-                remote: connection.remote,
+                remote: if connection.peer_local != 0 {
+                    connection.peer_local
+                } else {
+                    connection.remote
+                },
                 full,
                 encrypted: false,
                 body: LogicalBody::Close(LogicalClose {
@@ -341,7 +345,11 @@ impl PhysicalActor {
                 }
                 let close = LogicalFrame {
                     local: connection.local,
-                    remote: connection.remote,
+                    remote: if connection.peer_local != 0 {
+                        connection.peer_local
+                    } else {
+                        connection.remote
+                    },
                     full,
                     encrypted: false,
                     body: LogicalBody::Close(LogicalClose {

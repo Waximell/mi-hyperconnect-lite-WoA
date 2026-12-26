@@ -205,6 +205,8 @@ pub struct DaemonSnapshot {
     pub connected_peers: Vec<(Ipv4Addr, u16)>,
     pub pending_send_files: Vec<PathBuf>,
     pub session_state: String,
+    pub lan_pc_listening_port: Option<u16>,
+    pub lan_pc_advertising: bool,
     pub logs: std::collections::VecDeque<String>,
 }
 
@@ -215,6 +217,13 @@ impl DaemonSnapshot {
             DaemonEvent::DevicesUpdated(d) => self.devices = d.clone(),
             DaemonEvent::ConnectedPeersUpdated(c) => self.connected_peers = c.clone(),
             DaemonEvent::SessionState(s) => self.session_state = s.clone(),
+            DaemonEvent::LanPcStatus {
+                listening_port,
+                advertising,
+            } => {
+                self.lan_pc_listening_port = *listening_port;
+                self.lan_pc_advertising = *advertising;
+            }
             DaemonEvent::Log(l) => {
                 self.logs.push_back(l.clone());
                 while self.logs.len() > 120 {
@@ -230,6 +239,10 @@ impl DaemonSnapshot {
             DaemonEvent::AccountUpdated(self.account.clone()),
             DaemonEvent::DevicesUpdated(self.devices.clone()),
             DaemonEvent::ConnectedPeersUpdated(self.connected_peers.clone()),
+            DaemonEvent::LanPcStatus {
+                listening_port: self.lan_pc_listening_port,
+                advertising: self.lan_pc_advertising,
+            },
         ];
         if !self.session_state.is_empty() {
             out.push(DaemonEvent::SessionState(self.session_state.clone()));

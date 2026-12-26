@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "2.4.4",
+    [string]$Version = "2.4.5",
     [string]$DistRoot = "",
     [switch]$SkipBuild,
     [switch]$AllowStale
@@ -142,19 +142,7 @@ Assert-NoReparsePointInTree -Path $pkgDir
 Assert-NoReparsePointInPath -Path $zipPath
 Assert-NoReparsePointInPath -Path $sumPath
 
-if (Test-Path -LiteralPath $pkgDir) { Remove-Item -LiteralPath $pkgDir -Recurse -Force }
-if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-New-Item -ItemType Directory -Force -Path "$pkgDir\scripts" | Out-Null
-
-Copy-Item -LiteralPath $exe "$pkgDir\mi-hyperconnect.exe" -Force
-Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") "$pkgDir\LICENSE" -Force
-Copy-Item -LiteralPath (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") "$pkgDir\THIRD_PARTY_NOTICES.md" -Force
-Copy-Item -LiteralPath (Join-Path $RepoRoot "CHANGELOG.md") "$pkgDir\CHANGELOG.md" -Force
-Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") "$pkgDir\README.md" -Force
-Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\bench-memory.ps1") "$pkgDir\scripts\bench-memory.ps1" -Force
-
-# Launcher / firewall / uninstall scripts live in scripts\windows-dist\ and are
-# shared verbatim with the CI Windows package (.github/workflows/ci-release.yml).
+# Validate required shared Windows dist files BEFORE removing any previous good package (P-L9).
 $winDist = Join-Path $RepoRoot "scripts\windows-dist"
 $requiredWinDistFiles = @(
     "启动小米互联轻量版.bat",
@@ -169,6 +157,16 @@ foreach ($rel in $requiredWinDistFiles) {
         throw "Missing shared Windows dist file: scripts\windows-dist\$rel"
     }
 }
+
+if (Test-Path -LiteralPath $pkgDir) { Remove-Item -LiteralPath $pkgDir -Recurse -Force }
+if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+New-Item -ItemType Directory -Force -Path "$pkgDir\scripts" | Out-Null
+
+Copy-Item -LiteralPath $exe "$pkgDir\mi-hyperconnect.exe" -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") "$pkgDir\LICENSE" -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") "$pkgDir\THIRD_PARTY_NOTICES.md" -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "CHANGELOG.md") "$pkgDir\CHANGELOG.md" -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") "$pkgDir\README.md" -Force
 Assert-NoReparsePointInTree -Path $winDist
 Get-ChildItem -LiteralPath $winDist -Force | Copy-Item -Destination $pkgDir -Recurse -Force
 

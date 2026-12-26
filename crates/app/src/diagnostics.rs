@@ -1259,6 +1259,7 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
         ("ui-send", 128 * 1024, 64 * 1024),
         ("ui-update", 128 * 1024, 64 * 1024),
         ("cli", 128 * 1024, 64 * 1024),
+        ("app", 128 * 1024, 64 * 1024),
     ] {
         let (role_text, role_size, existed) =
             read_role_log(&logs_dir, role, max_bytes, backup_bytes);

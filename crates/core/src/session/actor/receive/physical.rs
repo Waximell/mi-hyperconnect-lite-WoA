@@ -20,6 +20,9 @@ impl PhysicalActor {
         physical_id: u8,
     ) -> Result<()> {
         match frame.body {
+            PhysicalBody::SyncRequest(sync) if physical_id == 0 => {
+                self.handle_inbound_sync_request(sync)?;
+            }
             PhysicalBody::SyncReply(sync) if physical_id == 1 => {
                 self.handle_upgrade_sync(sync, physical_id).await?;
             }
@@ -109,6 +112,38 @@ impl PhysicalActor {
         self.phase(&format!(
             "secondary Physical synced, sending authenticated Introduction full={full} local={local} frame_type={frame_kind} tunnel_port={tunnel_port:?}"
         ));
+        Ok(())
+    }
+
+    fn handle_inbound_sync_request(
+        &mut self,
+        sync: crate::protocol::wire::lyra::PhysicalSync,
+    ) -> Result<()> {
+        if !self.physical_ready {
+            self.physical_ready = true;
+            self.session
+                .lifecycle()
+                .transition(crate::session::SessionState::PhysicalSynced);
+            let peer_dev = sync.device.unwrap_or_default();
+            self.peer_type = peer_dev.device_type() as u32;
+            self.peer_short = String::from_utf8_lossy(peer_dev.short_id()).into_owned();
+            if let Some(name) = peer_dev.name.as_deref()
+                && !name.is_empty()
+            {
+                self.phase(&format!(
+                    "inbound PhysicalSyncRequest from {name} (type={})",
+                    self.peer_type
+                ));
+            }
+        }
+        let reply = crate::session::device::physical_sync_reply(
+            self.session.account(),
+            &self.session.inner.options.device_name,
+            self.session.account().device_type,
+            self.transport.medium(),
+            self.session.inner.options.wifi_capabilities.as_ref(),
+        );
+        self.queue_on(0, &reply.try_encode()?)?;
         Ok(())
     }
 

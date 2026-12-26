@@ -12,7 +12,7 @@ pub mod updater;
 
 pub const DEFAULT_DEVICE_NAME: &str = "MiHyperConnect";
 pub use common::{Error, Result};
-pub use config::{AppConfig, UpdateSource};
+pub use config::{AppConfig, ClipboardSyncMode, UpdateSource};
 pub use features::{clipboard, mishare};
 pub use identity::{
     Account, AccountRecord, AccountStore, Credentials, DeviceProfile, QrLogin, ServiceRegion,

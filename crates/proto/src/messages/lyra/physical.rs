@@ -53,6 +53,17 @@ impl PhysicalFrame {
         }
     }
 
+    pub fn sync_reply(timestamp: u64, device: PhysicalDevice, medium: u64) -> Self {
+        Self {
+            id: 1,
+            body: PhysicalBody::SyncReply(PhysicalSyncReply {
+                timestamp: Some(timestamp),
+                device: Some(device),
+                medium: Some(medium),
+            }),
+        }
+    }
+
     pub fn heartbeat(uptime_ms: u64, status: u64) -> Self {
         Self {
             id: 0,

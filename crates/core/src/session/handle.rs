@@ -94,11 +94,47 @@ impl Session {
         }
     }
 
+    /// Accepts an inbound authenticated Lyra session over an already-accepted LAN KCP link
+    /// (used for experimental LAN PC-to-PC transfers).
+    pub fn accept_lan(
+        account: &Account,
+        local_ip: Ipv4Addr,
+        peer_addr: std::net::SocketAddr,
+        peer_name: String,
+        peer_device_type: u32,
+        link: crate::transport::lan::LanLink,
+        options: ConnectOptions,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        let peer_ip = match peer_addr.ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            std::net::IpAddr::V6(_) => anyhow::bail!("LAN session accept requires IPv4 peer"),
+        };
+        let endpoint = DeviceEndpoint {
+            local_ip,
+            ip: peer_ip,
+            port: peer_addr.port(),
+            name: peer_name,
+            device_type: peer_device_type,
+            instance: format!("lan-in:{peer_ip}"),
+        };
+        Self::start_link_with_role(account, &endpoint, options, Box::new(link), true)
+    }
+
     pub(crate) fn start_link(
         account: &Account,
         endpoint: &DeviceEndpoint,
         options: ConnectOptions,
         link: Box<dyn Link>,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        Self::start_link_with_role(account, endpoint, options, link, false)
+    }
+
+    fn start_link_with_role(
+        account: &Account,
+        endpoint: &DeviceEndpoint,
+        options: ConnectOptions,
+        link: Box<dyn Link>,
+        inbound: bool,
     ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
         let (commands, receiver) = mpsc::channel(64);
         let (events, _) = broadcast::channel(256);
@@ -144,7 +180,8 @@ impl Session {
             .lifecycle()
             .transition(crate::session::SessionState::Linking { kind });
         let (ready, waiting) = oneshot::channel();
-        let actor = PhysicalActor::new(session.clone(), link, receiver, ready)?;
+        let mut actor = PhysicalActor::new(session.clone(), link, receiver, ready)?;
+        actor.set_inbound(inbound);
         let task_session = session.clone();
         let handle = tokio::spawn(async move {
             if let Err(error) = actor.run().await {
