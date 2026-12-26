@@ -5961,6 +5961,15 @@ const MAX_FONTCONFIG_CJK_CANDIDATES: usize = 32;
 #[cfg(not(target_os = "windows"))]
 const FC_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
 
+/// fontconfig encodes a variable-font instance in the upper 16 bits of `%{index}`
+/// (`namedinstance << 16 | face_index`), while `ab_glyph` only understands a plain
+/// face index inside a collection. Mask the instance off so a fontconfig hit like
+/// `262146` (Noto Sans CJK SC Regular) resolves to face 2 instead of being rejected.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn normalize_fc_index(index: u32) -> u32 {
+    index & 0xffff
+}
+
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
     let mut seen = std::collections::HashSet::new();
@@ -5976,6 +5985,7 @@ fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
         let Ok(index) = raw_index.trim().parse::<u32>() else {
             continue;
         };
+        let index = normalize_fc_index(index);
         let key = (path.to_owned(), index);
         if seen.insert(key.clone()) {
             out.push(key);
@@ -5988,10 +5998,10 @@ fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
+fn query_fontconfig_sorted(pattern: &str) -> Vec<(String, u32)> {
     use std::io::Read as _;
     let Ok(mut child) = std::process::Command::new("fc-match")
-        .args(["-s", "-f", "%{file}\t%{index}\n", "sans-serif:lang=zh-cn"])
+        .args(["-s", "-f", "%{file}\t%{index}\n", pattern])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -6044,6 +6054,16 @@ fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
     parse_fc_match_output(&text)
 }
 
+#[cfg(not(target_os = "windows"))]
+fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
+    query_fontconfig_sorted("sans-serif:lang=zh-cn")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_fontconfig_symbol_candidates() -> Vec<(String, u32)> {
+    query_fontconfig_sorted(":charset=2192")
+}
+
 fn try_load_cjk_font_bytes(bytes: Vec<u8>, index: u32) -> Option<FontData> {
     use ab_glyph::{Font as _, GlyphId};
     let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).ok()?;
@@ -6062,6 +6082,22 @@ fn try_load_cjk_font_bytes(bytes: Vec<u8>, index: u32) -> Option<FontData> {
 fn try_load_cjk_font(path: &str, index: u32) -> Option<FontData> {
     let bytes = std::fs::read(path).ok()?;
     try_load_cjk_font_bytes(bytes, index)
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn try_load_symbol_font(path: &str, index: u32) -> Option<FontData> {
+    use ab_glyph::{Font as _, GlyphId};
+    let bytes = std::fs::read(path).ok()?;
+    let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).ok()?;
+    for ch in ['\u{2192}', '\u{2190}'] {
+        let gid = font.glyph_id(ch);
+        if gid == GlyphId(0) || font.outline_glyph(gid.with_scale(16.0)).is_none() {
+            return None;
+        }
+    }
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
+    Some(data)
 }
 
 fn install_light_theme_and_fonts(ctx: &egui::Context) {
@@ -6174,6 +6210,29 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
     }
     if !loaded {
         tracing::warn!("no usable CJK font found; Chinese text may render as tofu");
+    }
+    // egui's bundled fonts lack the arrows (U+2190/U+2192) used by wizard
+    // labels; the CJK font picked above often lacks them too (e.g.
+    // DroidSansFallbackFull). Append a system symbol font as a last resort.
+    #[cfg(not(target_os = "windows"))]
+    if loaded {
+        for (path, index) in query_fontconfig_symbol_candidates() {
+            if let Some(data) = try_load_symbol_font(&path, index) {
+                tracing::info!("loaded symbol font: {path} (index={index})");
+                fonts.font_data.insert("symbols".into(), Arc::new(data));
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .push("symbols".into());
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .push("symbols".into());
+                break;
+            }
+        }
     }
     ctx.set_fonts(fonts);
 }
@@ -6702,6 +6761,17 @@ malformed-line
                 (MAX_FONTCONFIG_CJK_CANDIDATES - 1) as u32
             )
         );
+    }
+
+    #[test]
+    fn normalize_fc_index_strips_variable_font_instance_bits() {
+        // Noto Sans CJK SC Regular: namedinstance 4, face 2 -> 262146.
+        assert_eq!(normalize_fc_index(262146), 2);
+        assert_eq!(normalize_fc_index(262144), 0);
+        assert_eq!(normalize_fc_index(131073), 1);
+        // Plain collection indices (no instance bits) pass through unchanged.
+        assert_eq!(normalize_fc_index(2), 2);
+        assert_eq!(normalize_fc_index(0), 0);
     }
 
     #[test]
