@@ -357,6 +357,17 @@ impl PhysicalActor {
         c.channel_generation = Some(generation);
         c.channel_ready = false;
         let (local_ip, peer_ip) = self.route_for(c.physical);
+        let primary_peer_ip = self.session.primary_peer_ip();
+        let alt_peer_ip = (!primary_peer_ip.is_unspecified() && primary_peer_ip != peer_ip)
+            .then_some(primary_peer_ip);
+        let mut local_ips = vec![local_ip];
+        if let Ok(ifaces) = crate::transport::discovery::interfaces() {
+            for iface in ifaces {
+                if !iface.address.is_unspecified() && !local_ips.contains(&iface.address) {
+                    local_ips.push(iface.address);
+                }
+            }
+        }
         let link_kind = self.link_kind_for(c.physical);
         let (commands, receiver) = mpsc::channel(64);
         let (key_tx, key_rx) = tokio::sync::watch::channel(None);
@@ -390,7 +401,10 @@ impl PhysicalActor {
             kcp: Kcp::new()?,
             key: c.trans_key.clone(),
             peer,
+            candidate_peer: peer,
             peer_ip,
+            alt_peer_ip,
+            local_ips,
             sdk_id,
             generation,
             server,
@@ -447,14 +461,39 @@ struct ServerReadyGate {
     settle_until: Option<Instant>,
 }
 
-/// Verify an inbound SDK UDP packet comes from the expected peer IP (and, once
-/// locked, the exact peer socket address) without weakening source filtering.
+/// Matches local transparent-proxy / TUN fake-IP loopback ranges (`127.0.0.0/8`
+/// and `198.18.0.0/15`, consistent with `receive.rs` MiExpress TCP allowlist).
+fn is_transparent_proxy_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback() || (o[0] == 198 && (o[1] & 0xfe) == 18)
+}
+
+/// Verify an inbound SDK UDP packet comes from the expected peer IP (or an
+/// alternate known peer IP / local multi-NIC / transparent-proxy source before
+/// authenticated lock-in), and once locked, the exact peer socket address.
+///
+/// KCP payloads remain authenticated by `sdk_id` + 32-byte `trans_key` AEAD,
+/// and `self.peer` is only locked after an authenticated/verified SDK packet
+/// arrives (`FA-M2`).
 fn should_accept_udp_source(
     expected_ip: Ipv4Addr,
+    alt_peer_ip: Option<Ipv4Addr>,
+    local_ips: &[Ipv4Addr],
     locked_peer: Option<SocketAddr>,
     actual: SocketAddr,
 ) -> bool {
-    actual.ip() == std::net::IpAddr::V4(expected_ip) && locked_peer.is_none_or(|p| p == actual)
+    if let Some(p) = locked_peer {
+        return p == actual;
+    }
+    match actual.ip() {
+        std::net::IpAddr::V4(v4) => {
+            v4 == expected_ip
+                || alt_peer_ip == Some(v4)
+                || local_ips.contains(&v4)
+                || is_transparent_proxy_ipv4(v4)
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
 }
 
 struct MediaActor {
@@ -462,7 +501,10 @@ struct MediaActor {
     kcp: Kcp,
     key: Zeroizing<Vec<u8>>,
     peer: Option<SocketAddr>,
+    candidate_peer: Option<SocketAddr>,
     peer_ip: Ipv4Addr,
+    alt_peer_ip: Option<Ipv4Addr>,
+    local_ips: Vec<Ipv4Addr>,
     sdk_id: u32,
     generation: u64,
     server: bool,
@@ -573,7 +615,7 @@ impl MediaActor {
         }
     }
     async fn send_kcp_packets(&mut self, packets: Vec<Vec<u8>>) -> Result<()> {
-        let Some(peer) = self.peer else {
+        let Some(peer) = self.peer.or(self.candidate_peer) else {
             return Ok(());
         };
         for packet in packets {
@@ -640,6 +682,11 @@ impl MediaActor {
         loop {
             if !self.associated && Instant::now() >= self.associate_deadline {
                 self.ready_channel.take();
+                if dropped_unexpected_source > 0 {
+                    anyhow::bail!(
+                        "SDK media association timed out (dropped {dropped_unexpected_source} UDP packets from unexpected source IP; check proxy/multi-NIC routing)"
+                    );
+                }
                 anyhow::bail!("SDK media association timed out");
             }
             let now_ms = self.started.elapsed().as_millis() as u32;
@@ -782,7 +829,13 @@ impl MediaActor {
                         }
                         Err(err) => return Err(err.into()),
                     };
-                    if !should_accept_udp_source(self.peer_ip, self.peer, source) {
+                    if !should_accept_udp_source(
+                        self.peer_ip,
+                        self.alt_peer_ip,
+                        &self.local_ips,
+                        self.peer,
+                        source,
+                    ) {
                         dropped_unexpected_source = dropped_unexpected_source.saturating_add(1);
                         if dropped_unexpected_source == 1
                             || dropped_unexpected_source.is_multiple_of(100)
@@ -810,7 +863,11 @@ impl MediaActor {
                         }
                         continue;
                     }
-                    self.peer = Some(source);
+                    // Record as candidate until an authenticated/verified SDK frame arrives,
+                    // preventing unauthenticated local KCP_CONV spoof packets from locking `self.peer` (FA-M2).
+                    if self.peer.is_none() {
+                        self.candidate_peer = Some(source);
+                    }
                 }
             }
             self.flush_deferred_event();
@@ -854,11 +911,23 @@ impl MediaActor {
                     tracing::warn!(target: "session", "[session] {err:#}");
                     continue;
                 }
+                if is_encrypted && self.peer.is_none() {
+                    self.peer = self.candidate_peer;
+                }
                 if packet.kind == 0 || packet.kind == 4 {
-                    ensure!(
-                        packet.id() == self.sdk_id,
-                        "SDK associated channel ID mismatch"
-                    );
+                    if packet.id() != self.sdk_id {
+                        tracing::debug!(
+                            target: "session",
+                            "[session] ignoring SDK control packet with mismatched id={} (expected={}) full={}",
+                            packet.id(),
+                            self.sdk_id,
+                            self.full
+                        );
+                        continue;
+                    }
+                    if self.peer.is_none() {
+                        self.peer = self.candidate_peer;
+                    }
                     if self.server {
                         self.kcp.send(&media::server_info(self.sdk_id))?;
                         self.flush_now().await?;
@@ -952,16 +1021,79 @@ mod tests {
     #[test]
     fn should_accept_udp_source_filters_wrong_ip_and_port() {
         let expected_ip = Ipv4Addr::new(192, 168, 1, 20);
+        let alt_ip = Ipv4Addr::new(192, 168, 1, 21);
+        let local_ips = [Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(10, 0, 0, 5)];
         let peer_a: SocketAddr = "192.168.1.20:50000".parse().unwrap();
         let peer_b: SocketAddr = "192.168.1.20:50001".parse().unwrap();
+        let peer_alt: SocketAddr = "192.168.1.21:50000".parse().unwrap();
+        let local_nic: SocketAddr = "10.0.0.5:50000".parse().unwrap();
         let proxy: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let fake_ip_proxy: SocketAddr = "198.18.0.5:50000".parse().unwrap();
         let other: SocketAddr = "192.168.1.99:50000".parse().unwrap();
 
-        assert!(should_accept_udp_source(expected_ip, None, peer_a));
-        assert!(!should_accept_udp_source(expected_ip, None, proxy));
-        assert!(!should_accept_udp_source(expected_ip, None, other));
-        assert!(should_accept_udp_source(expected_ip, Some(peer_a), peer_a));
-        assert!(!should_accept_udp_source(expected_ip, Some(peer_a), peer_b));
+        assert!(should_accept_udp_source(
+            expected_ip,
+            Some(alt_ip),
+            &local_ips,
+            None,
+            peer_a
+        ));
+        assert!(should_accept_udp_source(
+            expected_ip,
+            Some(alt_ip),
+            &local_ips,
+            None,
+            peer_alt
+        ));
+        assert!(should_accept_udp_source(
+            expected_ip,
+            None,
+            &local_ips,
+            None,
+            local_nic
+        ));
+        assert!(should_accept_udp_source(
+            expected_ip,
+            None,
+            &local_ips,
+            None,
+            proxy
+        ));
+        assert!(should_accept_udp_source(
+            expected_ip,
+            None,
+            &local_ips,
+            None,
+            fake_ip_proxy
+        ));
+        assert!(!should_accept_udp_source(
+            expected_ip,
+            Some(alt_ip),
+            &local_ips,
+            None,
+            other
+        ));
+        assert!(should_accept_udp_source(
+            expected_ip,
+            Some(alt_ip),
+            &local_ips,
+            Some(peer_a),
+            peer_a
+        ));
+        assert!(!should_accept_udp_source(
+            expected_ip,
+            Some(alt_ip),
+            &local_ips,
+            Some(peer_a),
+            peer_b
+        ));
+        assert!(!should_accept_udp_source(
+            expected_ip,
+            Some(alt_ip),
+            &local_ips,
+            Some(peer_a),
+            proxy
+        ));
     }
 
     #[test]

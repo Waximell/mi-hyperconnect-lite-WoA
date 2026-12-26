@@ -36,3 +36,10 @@ tracing-subscriber.workspace = true
 tray-icon.workspace = true
 uuid.workspace = true
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_System_Com",
+] }

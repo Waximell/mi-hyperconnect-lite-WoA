@@ -1,5 +1,39 @@
 # Changelog
 
+## v2.5.0 (2026-12-26)
+
+**新增 Windows 原生 BLE 靠近发现与非局域网 PC→手机直连 · 应用内原生 COM 防火墙一键 UAC 放行（零脚本防杀软误报）· 小米云端 `dm/lyra` 设备名同步与退出自动解绑 · 手机→电脑局域网/代理/大文件传输与 Win10 高 DPI 专项修复**
+
+### 新增与优化
+- **Windows 原生 BLE 靠近发现与跨网 PC→手机传输（`crates/core/src/transport/ble/`、`crates/app/src/daemon.rs`）**：
+  - 完整实现 Lyra BLE `0x55 0xAA` 分片/重组与 IEEE CRC-32、`0xFCC0`/`0xFC66` TLV 扫描与广播、无配对 GATT 客户端/服务端及 `Session::connect_ble`/`accept_ble`。
+  - 电脑与手机不在同一局域网时，支持通过蓝牙 BLE 发现附近手机并自动握手拉起 Wi-Fi Direct 直连传输，且将非局域网 LAN 探测回退上限压至 `2.5s`（已有退避记录时直接走 BLE）。注：受 Windows WinRT 标准接口限制，非局域网「手机主动发电脑」暂不支持，开启热点或处于同一局域网时支持完整双向高速互传。
+  - 同步上报本机蓝牙 MAC（`bt_mac`）至小米云端；`BlePeripheral::is_healthy()` 自动监听休眠唤醒与蓝牙开关异常并重建广播。
+- **应用内一键配置 Windows 防火墙（`crates/app/src/firewall.rs`、`crates/app/src/main.rs`、`crates/app/src/ui.rs`）**：
+  - 在「功能与设置」新增「Windows 防火墙入站放行 → 一键配置」按钮，彻底告别 PowerShell/CMD 派生脚本，改为 100% 原生 Windows COM API（`INetFwPolicy2` / `INetFwRule`）+ 自提权（`--configure-firewall`），覆盖 `Domain / Private / Public`（`LocalSubnet`）并清理历史重复规则，兼容卡巴斯基等安全软件不误报。
+  - 提权失败时通过标准用户预建临时文件回传精确 COM 错误码与步骤说明，设置页文本自动裁剪并支持悬停查看完整详情。
+- **小米云端设备生命周期集成（`crates/core/src/identity/account.rs`、`crates/app/src/daemon.rs`）**：
+  - 新增 `dm/lyra/deleteDevice`（退出登录时先尝试云端解绑本机设备，消除手机端残留旧电脑图标）、`dm/lyra/updateDevice`（启动/登录/改名时同步自定义名称与蓝牙 MAC 至小米云端）与 `dm/lyra/pullDeviceInfo`。
+
+### 手机→电脑传输与 Win10 高 DPI 修复
+- **手机→电脑入站连接与代理/多网卡兼容（`crates/core/src/session/actor/logical.rs`、`sdk.rs`、`crates/app/src/daemon.rs`）**：
+  - 仅在开启「高速传输（Wi-Fi 直连）」时对外宣告 `WifiCapabilities::gc_capable()` 与 `p2p_device_address`，切换开关时自动重连生效。
+  - 入站 SDK UDP 绑定 `0.0.0.0:0` 并对齐 MiExpress TCP 逻辑（支持多物理网卡、透明代理/TUN 场景与回退地址，收到非匹配 `sdk_id` 控制帧静默忽略不误拆通道）；缺少手机证书缓存时给出清晰中文指引。
+- **修复 >60s 大文件传输空闲通道误超时（`crates/core/src/features/mishare/receive.rs`）**：移除多通道有序传输模式下空闲 lane 首字节 `60s` 读超时，防止长时间大文件接收被空闲通道提前中断。
+- **Win10 原生标题栏自动迁移与跨屏高 DPI 修复（`crates/core/src/config.rs`、`crates/app/src/ui.rs`）**：
+  - 引入 `config_version = 2` 一次性迁移，为老配置中的 Win10 用户自动开启系统原生标题栏并兼容所有局部保存路径；隐藏原生标题栏模式下的重复内嵌关闭按钮。
+  - 使用 `EnumDisplayMonitors` + `system_dpi_scale()` 重写跨屏位置钳制与窗口坐标记录，混合 DPI 多屏拖拽与重开不再错位或裁切。
+
+### 多轮全量审查修复
+- **恢复 `reqwest` 的 `socks` 与 `rustls-tls-native-roots` 特性（`V250-H01`）**：避免纯 SOCKS5 代理静默回退直连与系统根证书校验失败。
+- **修复开机自启对账编码与转义（`V250-M01`）**：Windows 改用 `RegGetValueW` 原生读取 UTF-16 `REG_SZ`；Linux 统一 XDG 转义。
+- **并发与资源清理闭环（`DS-M1`～`DS-M3`、`DS-L1`～`DS-L2`、`FIN-L1`～`FIN-L2`、`V250-L01`～`V250-L02`）**：单调 `attempt_id` 防止陈旧建连回包覆盖新连接；`StartCleanupGuard` 与 `upgrade_ble_to_p2p` 异常路径确保释放 BLE/P2P 句柄；消除 `ipc-writer` 2ms 空转轮询；加固损坏 `install-id` 备份命名。
+
+### 测试验证
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks` 零警告通过；`cargo test --workspace` 全量通过。
+
+---
+
 ## v2.4.5 (2026-12-25)
 
 **新增剪贴板定向同步（按设备白名单）· 新增局域网 PC 传 PC（实验性开关，默认关闭）· 新增二级设置页面 · 修复逻辑槽位路由与 `net_bypass` 缓冲区重试（R2-L01）**

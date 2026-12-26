@@ -608,8 +608,9 @@ impl PhysicalActor {
         }
         ensure!(key.len() == 32, "invalid PeerPort key length");
         let prev_key = std::mem::replace(&mut c.trans_key, Zeroizing::new(key.to_vec()));
-        let (local_ip, _) = self.route_for(c.physical);
-        let socket = match crate::transport::net_bypass::bind_udp_to_local(local_ip).await {
+        // Bind `0.0.0.0:0` for inbound SDK UDP (symmetric with `receive.rs` MiExpress TCP)
+        // so loopback/multi-NIC transparent-proxy forwarded packets remain reachable (FA-M2).
+        let socket = match tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await {
             Ok(sock) => sock,
             Err(err) => {
                 c.trans_key = prev_key;

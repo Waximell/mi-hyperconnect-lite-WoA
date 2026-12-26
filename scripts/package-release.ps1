@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "2.4.5",
+    [string]$Version = "2.5.0",
     [string]$DistRoot = "",
     [switch]$SkipBuild,
     [switch]$AllowStale

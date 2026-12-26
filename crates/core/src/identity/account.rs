@@ -96,7 +96,16 @@ fn stable_device_id(
     let install_id = match std::fs::read_to_string(&id_file) {
         Ok(s) if is_valid_install_id(&s) => s.trim().to_owned(),
         Ok(_) => {
-            let backup = root.join(format!("install-id.corrupt.{}", epoch_secs()));
+            let ts = epoch_secs();
+            let mut backup = root.join(format!("install-id.corrupt.{ts}"));
+            let mut suffix = 1u32;
+            while backup.exists() && suffix <= 100 {
+                backup = root.join(format!("install-id.corrupt.{ts}.{suffix}"));
+                suffix += 1;
+            }
+            if backup.exists() {
+                backup = root.join(format!("install-id.corrupt.{ts}.{}", uuid::Uuid::new_v4()));
+            }
             tracing::warn!(
                 "corrupt install-id at {}; backing up to {} and regenerating",
                 id_file.display(),
@@ -724,6 +733,206 @@ impl Account {
         save_private(&directory.join("cert3.pem"), cert3_pem.as_bytes()).await?;
         Ok(candidate)
     }
+
+    /// URL-safe base64 SHA-256 of `device_id`, matching the `did` sent to `getCert`
+    /// and the `dm/lyra/*` cloud device management endpoints.
+    pub fn lyra_did(&self) -> String {
+        URL_SAFE_NO_PAD.encode(Sha256::digest(self.device_id.as_bytes()))
+    }
+
+    async fn load_miconnect_credentials(&self) -> Result<Credentials> {
+        let credentials = Credentials::load(&self.directory).await?;
+        ensure!(
+            credentials.sid == "miconnect",
+            "cloud device API requires miconnect credentials"
+        );
+        Ok(credentials)
+    }
+
+    const DM_LYRA_BIZ_CODE: i32 = 1;
+
+    /// Queries Xiaomi's `dm/lyra/pullDeviceInfo` cloud device list for the current account.
+    pub async fn pull_cloud_devices(&self) -> Result<serde_json::Value> {
+        self.pull_cloud_devices_with_biz_code(Self::DM_LYRA_BIZ_CODE, 0)
+            .await
+    }
+
+    async fn pull_cloud_devices_with_biz_code(
+        &self,
+        biz_code: i32,
+        pull_type: i32,
+    ) -> Result<serde_json::Value> {
+        let credentials = self.load_miconnect_credentials().await?;
+        let client = build_no_redirect_client(Duration::from_secs(12))?;
+        let payload = serde_json::json!({
+            "bizCode": biz_code,
+            "did": self.lyra_did(),
+            "maxNum": 50,
+            "pullType": pull_type,
+        });
+        let mut json = serde_json::to_vec(&payload)?;
+        json.push(b'\n');
+        account_post_stage(
+            &client,
+            &credentials,
+            "pullDeviceInfo",
+            "/appgateway/miot/miconnect_server/MiconnectService/dm/lyra/pullDeviceInfo",
+            &json,
+        )
+        .await
+    }
+
+    /// Unbinds/removes this PC device from Xiaomi's cloud device table (`dm/lyra/deleteDevice`)
+    /// so phones stop showing stale icons after logout.
+    pub async fn delete_cloud_device(&self) -> Result<serde_json::Value> {
+        let credentials = self.load_miconnect_credentials().await?;
+        let client = build_no_redirect_client(Duration::from_secs(8))?;
+        let payload = serde_json::json!({
+            "bizCode": Self::DM_LYRA_BIZ_CODE,
+            "deviceType": self.device_type,
+            "did": self.lyra_did(),
+            "originDid": self.device_id,
+        });
+        let mut json = serde_json::to_vec(&payload)?;
+        json.push(b'\n');
+        account_post_stage(
+            &client,
+            &credentials,
+            "deleteDevice",
+            "/appgateway/miot/miconnect_server/MiconnectService/dm/lyra/deleteDevice",
+            &json,
+        )
+        .await
+    }
+
+    /// Encodes the `ext.net_service` protobuf payload matching Xiaomi `dmsdk` /
+    /// `TrustedDeviceInfoFrame` wire fields so `dm/lyra/updateDevice` updates the
+    /// custom display name shown in HyperOS phone share sheets (`3号方案`).
+    pub fn build_cloud_device_info_json(&self, device_name: &str) -> Result<String> {
+        encode_cloud_device_info_json(
+            &self.device_id,
+            self.device_type,
+            self.region,
+            &self.full_id(),
+            &self.short_id(),
+            device_name,
+        )
+    }
+
+    /// Uploads the custom PC device name to Xiaomi's cloud `dm/lyra/updateDevice`
+    /// endpoint with `pushPolicy = 1` so phones refresh the share-sheet label.
+    pub async fn sync_cloud_device_name(&self, device_name: &str) -> Result<serde_json::Value> {
+        let device_info_json = self.build_cloud_device_info_json(device_name)?;
+        self.update_cloud_device(&device_info_json, 1).await
+    }
+
+    /// Uploads updated cloud device metadata (`dm/lyra/updateDevice`) for this PC.
+    pub async fn update_cloud_device(
+        &self,
+        device_info_json: &str,
+        push_policy: i32,
+    ) -> Result<serde_json::Value> {
+        let credentials = self.load_miconnect_credentials().await?;
+        let client = build_no_redirect_client(Duration::from_secs(10))?;
+        let did = self.lyra_did();
+        let payload = serde_json::json!({
+            "bizCode": Self::DM_LYRA_BIZ_CODE,
+            "deviceType": self.device_type,
+            "did": did,
+            "originDid": self.device_id,
+            "deviceInfo": device_info_json,
+            "pushPolicy": push_policy,
+            "msgPushType": 0,
+            "uniDid": did,
+        });
+        let mut json = serde_json::to_vec(&payload)?;
+        json.push(b'\n');
+        account_post_stage(
+            &client,
+            &credentials,
+            "updateDevice",
+            "/appgateway/miot/miconnect_server/MiconnectService/dm/lyra/updateDevice",
+            &json,
+        )
+        .await
+    }
+}
+
+fn encode_cloud_device_info_json(
+    device_id: &str,
+    device_type: u32,
+    region: ServiceRegion,
+    full_id: &str,
+    short_id: &str,
+    device_name: &str,
+) -> Result<String> {
+    let name = device_name.trim();
+    let effective_name = if name.is_empty() { "Windows PC" } else { name };
+    let mut pb = Vec::with_capacity(256);
+    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn push_varint_field(out: &mut Vec<u8>, field: u32, val: u64) {
+        push_varint(out, u64::from(field) << 3);
+        push_varint(out, val);
+    }
+    fn push_str_field(out: &mut Vec<u8>, field: u32, s: &str) {
+        push_varint(out, ((field as u64) << 3) | 2);
+        push_varint(out, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    let region_code = match region {
+        ServiceRegion::Cn => "cn",
+        ServiceRegion::Sg => "sg",
+        ServiceRegion::De => "de",
+        ServiceRegion::Ru => "ru",
+        ServiceRegion::I2 => "in",
+        ServiceRegion::Us => "us",
+    };
+    let os_code: u64 = if cfg!(windows) { 3 } else { 4 };
+    let os_version = if cfg!(windows) { "Windows" } else { "Linux" };
+
+    push_str_field(&mut pb, 1, effective_name); // name
+    push_varint_field(&mut pb, 2, u64::from(device_type)); // device_type
+    push_str_field(&mut pb, 3, full_id); // full_id
+    if let Some(bt_mac) = crate::transport::ble::local_bluetooth_mac() {
+        push_str_field(&mut pb, 5, &bt_mac); // bt_mac (used by HyperOS share sheet & BLE GATT)
+    }
+    push_varint_field(&mut pb, 10, os_code); // os (3 = Windows)
+    push_str_field(&mut pb, 11, effective_name); // model_name
+    push_str_field(&mut pb, 12, "6.0.510.10.1120194"); // lyra_version
+    push_varint_field(&mut pb, 16, 1);
+    push_varint_field(&mut pb, 18, 0x3FFF); // supported_medium
+    push_str_field(&mut pb, 19, region_code); // build_region
+    push_str_field(&mut pb, 20, effective_name); // market_name
+    push_str_field(&mut pb, 23, short_id); // short_id
+    push_str_field(&mut pb, 32, device_id); // uni_did
+    push_str_field(&mut pb, 34, os_version); // os_version
+    push_str_field(&mut pb, 37, effective_name); // real_device_name / custom_device_name
+
+    let did = URL_SAFE_NO_PAD.encode(Sha256::digest(device_id.as_bytes()));
+    let net_service_b64 = base64::engine::general_purpose::STANDARD.encode(&pb);
+    let payload = serde_json::json!({
+        "did": did,
+        "ext": {
+            "net_service": net_service_b64,
+        },
+        "type": device_type,
+    });
+    let mut s = serde_json::to_string(&payload)?;
+    s.push('\n');
+    Ok(s)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1719,5 +1928,57 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cloud_device_info_json_encodes_custom_name_in_net_service_protobuf() {
+        let device_id = "win-device-001";
+        let expected_did = URL_SAFE_NO_PAD.encode(Sha256::digest(device_id.as_bytes()));
+        let json_str = encode_cloud_device_info_json(
+            device_id,
+            Account::PC_DEVICE_TYPE,
+            ServiceRegion::Cn,
+            "1CC438CE2A67A39A5940E7A987A6B89D35753E26211FE890B26ECD1EF2D0B3AE",
+            "1CC438CE",
+            "我的Windows电脑",
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["did"].as_str(), Some(expected_did.as_str()));
+        assert_eq!(val["type"].as_u64(), Some(4));
+        let b64 = val["ext"]["net_service"].as_str().unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let needle = "我的Windows电脑".as_bytes();
+        let occurrences = raw.windows(needle.len()).filter(|w| *w == needle).count();
+        assert!(
+            occurrences >= 3,
+            "expected custom name in name, model_name, market_name, and real_device_name"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live Xiaomi cloud read-only probe using local signed-in account"]
+    async fn live_probe_dm_lyra_pull_device_info() {
+        let store = AccountStore::default_store();
+        let Some((rec, acc)) = store.load_active().await.expect("load_active") else {
+            panic!("no active local account signed in");
+        };
+        println!(
+            "Probing pullDeviceInfo for profile={:?} device_type={} lyra_did={}",
+            rec.profile,
+            acc.device_type,
+            acc.lyra_did()
+        );
+        for (biz_code, pull_type) in [(0, 0), (1, 0), (1, 1), (2, 0)] {
+            let resp = acc
+                .pull_cloud_devices_with_biz_code(biz_code, pull_type)
+                .await;
+            println!("bizCode={biz_code} pullType={pull_type} => {resp:#?}");
+            if resp.is_ok() {
+                break;
+            }
+        }
     }
 }

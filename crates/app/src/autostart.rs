@@ -112,22 +112,7 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
         let file = dir.join("mi-hyperconnect.desktop");
         if enabled {
             std::fs::create_dir_all(&dir)?;
-            // Escape per XDG Desktop Entry Exec quoting rules (N-05).
-            let raw = exe.display().to_string();
-            let mut escaped = String::with_capacity(raw.len());
-            for ch in raw.chars() {
-                match ch {
-                    '\\' => escaped.push_str("\\\\"),
-                    '"' => escaped.push_str("\\\""),
-                    '`' => escaped.push_str("\\`"),
-                    '$' => escaped.push_str("\\$"),
-                    '%' => escaped.push_str("%%"),
-                    other => escaped.push(other),
-                }
-            }
-            let content = format!(
-                "[Desktop Entry]\nType=Application\nName=Mi HyperConnect Lite\nExec=\"{escaped}\" --daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=false\n"
-            );
+            let content = render_linux_desktop_entry(&exe);
             std::fs::write(file, content)?;
         } else if file.exists() {
             std::fs::remove_file(file)?;
@@ -138,5 +123,37 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
     {
         let _ = (enabled, exe);
         Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn render_linux_desktop_entry(exe: &std::path::Path) -> String {
+    // Escape per XDG Desktop Entry Exec quoting rules (N-05, V250-M01).
+    let raw = exe.display().to_string();
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '`' => escaped.push_str("\\`"),
+            '$' => escaped.push_str("\\$"),
+            '%' => escaped.push_str("%%"),
+            other => escaped.push(other),
+        }
+    }
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Mi HyperConnect Lite\nExec=\"{escaped}\" --daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=false\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_linux_desktop_entry_escapes_xdg_special_chars() {
+        let path = std::path::Path::new(r#"/opt/a$b`c%d"e\f/mi-hyperconnect"#);
+        let entry = render_linux_desktop_entry(path);
+        assert!(entry.contains(r#"Exec="/opt/a\$b\`c%%d\"e\\f/mi-hyperconnect" --daemon"#));
     }
 }

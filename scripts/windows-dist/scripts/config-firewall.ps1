@@ -24,11 +24,9 @@ Remove-NetFirewallRule -DisplayName $ruleInP2pTcp -ErrorAction SilentlyContinue
 Remove-NetFirewallRule -DisplayName $ruleInP2pUdp -ErrorAction SilentlyContinue
 
 if (-not $Remove) {
-    New-NetFirewallRule -DisplayName $ruleInTcp -Direction Inbound -Action Allow -Protocol TCP -Program $exe -Profile Private -RemoteAddress LocalSubnet | Out-Null
-    New-NetFirewallRule -DisplayName $ruleInUdp -Direction Inbound -Action Allow -Protocol UDP -Program $exe -Profile Private -RemoteAddress LocalSubnet | Out-Null
-    New-NetFirewallRule -DisplayName $ruleInP2pTcp -Direction Inbound -Action Allow -Protocol TCP -Program $exe -Profile Public -RemoteAddress LocalSubnet | Out-Null
-    New-NetFirewallRule -DisplayName $ruleInP2pUdp -Direction Inbound -Action Allow -Protocol UDP -Program $exe -Profile Public -RemoteAddress LocalSubnet | Out-Null
-    Write-Host "已仅对 mi-hyperconnect.exe 添加专用网络/本地子网 TCP+UDP 入站放行规则，以及公用网络/本地子网（兼容 Wi-Fi 直连与手机个人热点）TCP+UDP 放行规则。" -ForegroundColor Green
+    New-NetFirewallRule -DisplayName $ruleInTcp -Direction Inbound -Action Allow -Protocol TCP -Program $exe -Profile Domain,Private,Public -RemoteAddress LocalSubnet | Out-Null
+    New-NetFirewallRule -DisplayName $ruleInUdp -Direction Inbound -Action Allow -Protocol UDP -Program $exe -Profile Domain,Private,Public -RemoteAddress LocalSubnet | Out-Null
+    Write-Host "已为 mi-hyperconnect.exe 添加本地子网 TCP+UDP 入站放行规则（覆盖域/专用/公用网络，兼容局域网、Wi-Fi 直连与手机个人热点）。" -ForegroundColor Green
 } else {
     Write-Host "已移除 mi-hyperconnect.exe 防火墙规则。" -ForegroundColor Green
 }

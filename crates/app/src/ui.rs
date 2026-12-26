@@ -147,27 +147,41 @@ pub fn should_use_native_titlebar(config: &AppConfig) -> bool {
 /// Pure helper capping a desired `[width, height]` (egui logical points) to
 /// `work_area` so the window never overflows the current monitor at high DPI
 /// scaling (e.g. 1080p @ 150%/200%, 768p @ 125%).
-fn clamped_window_size_for_work_area(desired: [f32; 2], work_area: Option<[f32; 2]>) -> [f32; 2] {
+///
+/// When `native_titlebar` is enabled, reserves extra vertical space (`40pt`)
+/// for the OS titlebar and window frame so the inner client area + non-client
+/// chrome stays strictly inside `work_area` (P2-M1).
+fn clamped_window_size_for_work_area(
+    desired: [f32; 2],
+    work_area: Option<[f32; 2]>,
+    native_titlebar: bool,
+) -> [f32; 2] {
     let Some([work_w, work_h]) = work_area else {
         return desired;
     };
+    let chrome_h = if native_titlebar { 40.0 } else { 0.0 };
+    let usable_h = (work_h - chrome_h).max(320.0);
     let max_w = if work_w >= 384.0 {
         (work_w - 24.0).max(360.0)
     } else {
         work_w.max(300.0)
     };
-    let max_h = if work_h >= 484.0 {
-        (work_h - 24.0).max(460.0)
+    let max_h = if usable_h >= 484.0 {
+        (usable_h - 24.0).max(460.0)
     } else {
-        (work_h - 16.0).max(320.0)
+        (usable_h - 16.0).max(320.0)
     };
     [desired[0].min(max_w), desired[1].min(max_h)]
 }
 
 /// Cap a desired `[width, height]` (egui logical points) to the primary work
 /// area before a window handle exists.
-pub fn clamped_window_size(desired: [f32; 2]) -> [f32; 2] {
-    clamped_window_size_for_work_area(desired, win32_window::primary_work_area_logical_size())
+pub fn clamped_window_size(desired: [f32; 2], native_titlebar: bool) -> [f32; 2] {
+    clamped_window_size_for_work_area(
+        desired,
+        win32_window::primary_work_area_logical_size(),
+        native_titlebar,
+    )
 }
 
 pub struct MiApp {
@@ -207,6 +221,7 @@ pub struct MiApp {
     last_window_w: f32,
     last_window_h: f32,
     last_pixels_per_point: f32,
+    last_work_area: Option<[f32; 2]>,
     last_outer_pos: Option<[f32; 2]>,
     pos_dirty_at: Option<std::time::Instant>,
     show_devices_modal: bool,
@@ -240,6 +255,12 @@ pub struct MiApp {
     update_check_rx: Option<std::sync::mpsc::Receiver<Result<CheckOutcome, String>>>,
     update_status_banner: Option<(String, Color32, std::time::Instant)>,
     update_available: Option<ReleaseInfo>,
+    #[cfg(windows)]
+    firewall_busy: bool,
+    #[cfg(windows)]
+    firewall_status: Option<(bool, String)>,
+    #[cfg(windows)]
+    firewall_rx: Option<std::sync::mpsc::Receiver<crate::firewall::FirewallOutcome>>,
 }
 
 impl MiApp {
@@ -405,13 +426,16 @@ impl MiApp {
 
         let tray_state_mode = config.tray_open_mode;
         let native_titlebar = should_use_native_titlebar(&config);
-        let [initial_w, initial_h] = clamped_window_size([
-            WIN_W,
-            match initial_screen {
-                Screen::SendFiles => send_mode.window_height(),
-                other => other.window_height(),
-            },
-        ]);
+        let [initial_w, initial_h] = clamped_window_size(
+            [
+                WIN_W,
+                match initial_screen {
+                    Screen::SendFiles => send_mode.window_height(),
+                    other => other.window_height(),
+                },
+            ],
+            native_titlebar,
+        );
         let initial_ppp = cc.egui_ctx.pixels_per_point();
         let mut app = Self {
             screen: initial_screen,
@@ -454,6 +478,7 @@ impl MiApp {
             last_window_w: initial_w,
             last_window_h: initial_h,
             last_pixels_per_point: initial_ppp,
+            last_work_area: win32_window::primary_work_area_logical_size(),
             last_outer_pos: None,
             pos_dirty_at: None,
             show_devices_modal: false,
@@ -483,6 +508,12 @@ impl MiApp {
             update_check_rx: None,
             update_status_banner: None,
             update_available: None,
+            #[cfg(windows)]
+            firewall_busy: false,
+            #[cfg(windows)]
+            firewall_status: None,
+            #[cfg(windows)]
+            firewall_rx: None,
         };
         if !preview_mode && initial_screen != Screen::SendFiles {
             app.start_update_check(&cc.egui_ctx, false);
@@ -503,7 +534,7 @@ impl MiApp {
         desired: [f32; 2],
         work_area: Option<[f32; 2]>,
     ) {
-        let [w, h] = clamped_window_size_for_work_area(desired, work_area);
+        let [w, h] = clamped_window_size_for_work_area(desired, work_area, self.native_titlebar);
         if (self.last_window_w - w).abs() > 1.0 || (self.last_window_h - h).abs() > 1.0 {
             self.last_window_w = w;
             self.last_window_h = h;
@@ -512,12 +543,20 @@ impl MiApp {
     }
 
     fn sync_dpi_window_size(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let work_area = win32_window::window_work_area_logical_size(frame);
+        let work_area_changed = match (self.last_work_area, work_area) {
+            (Some(a), Some(b)) => (a[0] - b[0]).abs() > 1.0 || (a[1] - b[1]).abs() > 1.0,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if work_area.is_some() {
+            self.last_work_area = work_area;
+        }
         let ppp = ctx.pixels_per_point();
-        if (ppp - self.last_pixels_per_point).abs() <= 0.01 {
+        if (ppp - self.last_pixels_per_point).abs() <= 0.01 && !work_area_changed {
             return;
         }
         self.last_pixels_per_point = ppp;
-        let work_area = win32_window::window_work_area_logical_size(frame);
         let desired = [WIN_W, self.desired_window_height()];
         self.apply_clamped_window_size(ctx, desired, work_area);
     }
@@ -530,19 +569,17 @@ impl MiApp {
         self.show_logs_modal = false;
         self.show_diagnostics_modal = false;
         let desired = [WIN_W, self.desired_window_height()];
-        self.apply_clamped_window_size(
-            ctx,
-            desired,
-            win32_window::primary_work_area_logical_size(),
-        );
+        let work_area = self
+            .last_work_area
+            .or_else(win32_window::primary_work_area_logical_size);
+        self.apply_clamped_window_size(ctx, desired, work_area);
     }
 
     fn sync_window_height(&mut self, ctx: &egui::Context, h: f32) {
-        self.apply_clamped_window_size(
-            ctx,
-            [WIN_W, h],
-            win32_window::primary_work_area_logical_size(),
-        );
+        let work_area = self
+            .last_work_area
+            .or_else(win32_window::primary_work_area_logical_size);
+        self.apply_clamped_window_size(ctx, [WIN_W, h], work_area);
     }
 
     fn record_window_pos(&mut self, ctx: &egui::Context) {
@@ -550,7 +587,17 @@ impl MiApp {
             return;
         }
         if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
-            let p = [rect.min.x, rect.min.y];
+            // Convert host-monitor egui logical points -> physical pixels -> system-DPI
+            // logical points so saved positions share the exact coordinate space used by
+            // `clamp_pos_to_virtual_screen` and winit `with_position` on mixed-DPI setups (FA-H2).
+            let host_ppp = ctx.pixels_per_point();
+            let sys_scale = win32_window::system_dpi_scale();
+            let ratio = if host_ppp.is_finite() && host_ppp > 0.0 && sys_scale > 0.0 {
+                host_ppp / sys_scale
+            } else {
+                1.0
+            };
+            let p = [rect.min.x * ratio, rect.min.y * ratio];
             if !p[0].is_finite() || !p[1].is_finite() {
                 return;
             }
@@ -995,43 +1042,50 @@ impl MiApp {
             TEXT_PRIMARY,
         );
 
-        // Version subtitle right of title, left of close button
+        // Version subtitle right of title; omit duplicate close button when OS native titlebar is active (P2-L1).
+        let subtitle_right = if self.native_titlebar {
+            row_rect.right()
+        } else {
+            close_rect.left() - 10.0
+        };
         ui.painter().text(
-            Pos2::new(close_rect.left() - 10.0, row_rect.center().y + 1.0),
+            Pos2::new(subtitle_right, row_rect.center().y + 1.0),
             Align2::RIGHT_CENTER,
             subtitle,
             FontId::proportional(12.0),
             TEXT_MUTED,
         );
 
-        // Close × button
-        let close_resp = ui
-            .interact(close_rect, ui.id().with("header_close"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if close_resp.hovered() {
-            ui.painter()
-                .rect_filled(close_rect, CornerRadius::same(6), BTN_SOFT_BG);
-        }
-        let c = close_rect.center();
-        let d = 4.8_f32;
-        let stroke = Stroke::new(
-            1.6_f32,
+        if !self.native_titlebar {
+            // Close × button
+            let close_resp = ui
+                .interact(close_rect, ui.id().with("header_close"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             if close_resp.hovered() {
-                TEXT_PRIMARY
-            } else {
-                TEXT_MUTED
-            },
-        );
-        ui.painter().line_segment(
-            [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
-            stroke,
-        );
-        ui.painter().line_segment(
-            [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
-            stroke,
-        );
-        if close_resp.clicked() {
-            self.close_or_hide(ctx);
+                ui.painter()
+                    .rect_filled(close_rect, CornerRadius::same(6), BTN_SOFT_BG);
+            }
+            let c = close_rect.center();
+            let d = 4.8_f32;
+            let stroke = Stroke::new(
+                1.6_f32,
+                if close_resp.hovered() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                },
+            );
+            ui.painter().line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                stroke,
+            );
+            if close_resp.clicked() {
+                self.close_or_hide(ctx);
+            }
         }
     }
 
@@ -1828,9 +1882,10 @@ impl MiApp {
 
                 ui.add_space(6.0);
 
-                // Card 3: 4 System toggles + Tray icon open mode sliding switch
+                // Card 3: 4 System toggles + Tray icon open mode sliding switch (+ Windows Firewall row)
+                let c3_rows = if cfg!(windows) { 6.0_f32 } else { 5.0_f32 };
                 let (c3, _) =
-                    ui.allocate_exact_size(Vec2::new(width, row_h * 5.0 + 4.0), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(width, row_h * c3_rows + 4.0), Sense::hover());
                 ui.painter()
                     .rect_filled(c3, CornerRadius::same(16), CARD_BG);
                 ui.painter().rect_stroke(
@@ -1892,6 +1947,116 @@ impl MiApp {
                     Stroke::new(1.0_f32, DIVIDER),
                 );
                 dirty |= paint_tray_mode_row(ui, mode_row, pad, &mut self.config.tray_open_mode);
+
+                #[cfg(windows)]
+                {
+                    let fw_row = Rect::from_min_size(
+                        Pos2::new(c3.left(), c3.top() + 2.0 + 5.0 * row_h),
+                        Vec2::new(width, row_h),
+                    );
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(fw_row.left() + pad, fw_row.top()),
+                            Pos2::new(fw_row.right() - pad, fw_row.top()),
+                        ],
+                        Stroke::new(1.0_f32, DIVIDER),
+                    );
+                    let btn_w = 76.0_f32;
+                    let btn_h = 26.0_f32;
+                    let btn_rect = Rect::from_min_size(
+                        Pos2::new(
+                            fw_row.right() - pad - btn_w,
+                            fw_row.center().y - btn_h * 0.5,
+                        ),
+                        Vec2::new(btn_w, btn_h),
+                    );
+                    let text_left = fw_row.left() + pad;
+                    let text_right = (btn_rect.left() - 8.0).max(text_left);
+                    let text_clip = Rect::from_min_max(
+                        Pos2::new(text_left, fw_row.top()),
+                        Pos2::new(text_right, fw_row.bottom()),
+                    );
+                    let text_painter = ui.painter().with_clip_rect(text_clip);
+                    text_painter.text(
+                        Pos2::new(text_left, fw_row.top() + 6.0),
+                        Align2::LEFT_TOP,
+                        "Windows 防火墙入站放行",
+                        FontId::proportional(12.8),
+                        TEXT_PRIMARY,
+                    );
+                    let (sub_text, sub_color) = if self.firewall_busy {
+                        ("正在等待管理员（UAC）授权并写入规则…", BLUE)
+                    } else if let Some((ok, ref msg)) = self.firewall_status {
+                        (msg.as_str(), if ok { GREEN } else { AMBER })
+                    } else {
+                        ("手机无法发电脑时点此放行（将弹出 UAC 授权）", TEXT_MUTED)
+                    };
+                    text_painter.text(
+                        Pos2::new(text_left, fw_row.top() + 22.0),
+                        Align2::LEFT_TOP,
+                        sub_text,
+                        FontId::proportional(10.5),
+                        sub_color,
+                    );
+                    if let Some((false, ref full_err)) = self.firewall_status {
+                        let sub_hover_rect = Rect::from_min_max(
+                            Pos2::new(text_left, fw_row.top() + 18.0),
+                            Pos2::new(text_right, fw_row.bottom()),
+                        );
+                        ui.interact(
+                            sub_hover_rect,
+                            egui::Id::new("fw_status_tip"),
+                            Sense::hover(),
+                        )
+                        .on_hover_text(full_err);
+                    }
+                    let btn_sense = if self.firewall_busy {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    };
+                    let btn_resp =
+                        ui.interact(btn_rect, egui::Id::new("btn_config_firewall"), btn_sense);
+                    if !self.firewall_busy && btn_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let btn_fill = if self.firewall_busy {
+                        BTN_SOFT_BG
+                    } else if btn_resp.hovered() {
+                        Color32::from_rgb(0xE8, 0xF1, 0xFF)
+                    } else {
+                        BTN_SOFT_BG
+                    };
+                    let btn_stroke = if self.firewall_busy {
+                        CARD_BORDER
+                    } else if btn_resp.hovered() {
+                        BLUE
+                    } else {
+                        CARD_BORDER
+                    };
+                    ui.painter()
+                        .rect_filled(btn_rect, CornerRadius::same(8), btn_fill);
+                    ui.painter().rect_stroke(
+                        btn_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0_f32, btn_stroke),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        btn_rect.center(),
+                        Align2::CENTER_CENTER,
+                        if self.firewall_busy {
+                            "配置中…"
+                        } else {
+                            "一键配置"
+                        },
+                        FontId::proportional(11.5),
+                        if self.firewall_busy { TEXT_MUTED } else { BLUE },
+                    );
+                    if !self.firewall_busy && btn_resp.clicked() {
+                        self.start_firewall_config(ctx);
+                    }
+                }
             });
         if dirty {
             self.save_config(ctx);
@@ -3199,12 +3364,15 @@ impl MiApp {
 
                             // Subtle online dot on bottom-right edge of the orb
                             let dot_pos = Pos2::new(orb_center.x + 21.0, orb_center.y + 21.0);
+                            let is_ble = ep.instance.starts_with("ble:");
                             ui.painter().circle_filled(dot_pos, 6.5, CARD_BG);
                             ui.painter().circle_filled(
                                 dot_pos,
                                 4.5,
                                 if is_conn {
                                     GREEN
+                                } else if is_ble {
+                                    BLUE
                                 } else {
                                     Color32::from_rgb(148, 163, 184)
                                 },
@@ -3864,7 +4032,61 @@ impl MiApp {
         }
     }
 
+    #[cfg(windows)]
+    fn start_firewall_config(&mut self, ctx: &egui::Context) {
+        if self.firewall_busy {
+            return;
+        }
+        self.firewall_busy = true;
+        self.firewall_status = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.firewall_rx = Some(rx);
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = crate::firewall::configure_windows_firewall();
+            let _ = tx.send(outcome);
+            ctx_bg.request_repaint();
+        });
+    }
+
     fn poll_updates(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if let Some(rx) = self.firewall_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.firewall_busy = false;
+                    self.firewall_rx = None;
+                    match outcome {
+                        crate::firewall::FirewallOutcome::Configured => {
+                            self.firewall_status =
+                                Some((true, "已放行当前程序（局域网 / 热点 / Wi-Fi 直连）".into()));
+                            self.push_log(
+                                "已通过 UAC 添加 Windows 防火墙本地子网 TCP/UDP 入站放行规则"
+                                    .into(),
+                            );
+                        }
+                        crate::firewall::FirewallOutcome::Cancelled => {
+                            self.firewall_status = Some((false, "已取消管理员授权".into()));
+                        }
+                        crate::firewall::FirewallOutcome::Failed(err) => {
+                            self.firewall_status = Some((false, err.clone()));
+                            self.push_log(format!("防火墙配置失败：{err}"));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.firewall_busy = false;
+                    self.firewall_rx = None;
+                    self.firewall_status = Some((false, "防火墙配置任务异常中断".into()));
+                    ctx.request_repaint();
+                }
+            }
+        }
+
         if let Some((_, _, expires_at)) = &self.update_status_banner {
             let now = std::time::Instant::now();
             if now >= *expires_at {
@@ -4097,7 +4319,8 @@ impl UpdateWindowApp {
     ) -> Self {
         install_light_theme_and_fonts(&cc.egui_ctx);
         let native_titlebar = should_use_native_titlebar(&config);
-        let [initial_w, initial_h] = clamped_window_size([UPDATE_WIN_W, UPDATE_WIN_H]);
+        let [initial_w, initial_h] =
+            clamped_window_size([UPDATE_WIN_W, UPDATE_WIN_H], native_titlebar);
         let initial_ppp = cc.egui_ctx.pixels_per_point();
         Self {
             info,
@@ -4333,6 +4556,7 @@ impl eframe::App for UpdateWindowApp {
             let [w, h] = clamped_window_size_for_work_area(
                 [UPDATE_WIN_W, UPDATE_WIN_H],
                 win32_window::window_work_area_logical_size(frame),
+                self.native_titlebar,
             );
             if (self.last_window_w - w).abs() > 1.0 || (self.last_window_h - h).abs() > 1.0 {
                 self.last_window_w = w;
@@ -4386,40 +4610,47 @@ impl eframe::App for UpdateWindowApp {
                     FontId::proportional(18.0),
                     TEXT_PRIMARY,
                 );
+                let subtitle_right = if self.native_titlebar {
+                    row_rect.right()
+                } else {
+                    close_rect.left() - 10.0
+                };
                 ui.painter().text(
-                    Pos2::new(close_rect.left() - 10.0, row_rect.center().y + 1.0),
+                    Pos2::new(subtitle_right, row_rect.center().y + 1.0),
                     Align2::RIGHT_CENTER,
                     format!("{} · 发现新版本", self.info.tag),
                     FontId::proportional(12.0),
                     TEXT_MUTED,
                 );
-                let close_resp = ui
-                    .interact(close_rect, ui.id().with("upd_close"), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if close_resp.hovered() {
-                    ui.painter()
-                        .rect_filled(close_rect, CornerRadius::same(6), BTN_SOFT_BG);
-                }
-                let c = close_rect.center();
-                let d = 4.8_f32;
-                let st = Stroke::new(
-                    1.6_f32,
+                if !self.native_titlebar {
+                    let close_resp = ui
+                        .interact(close_rect, ui.id().with("upd_close"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if close_resp.hovered() {
-                        TEXT_PRIMARY
-                    } else {
-                        TEXT_MUTED
-                    },
-                );
-                ui.painter().line_segment(
-                    [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
-                    st,
-                );
-                ui.painter().line_segment(
-                    [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
-                    st,
-                );
-                if close_resp.clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                        ui.painter()
+                            .rect_filled(close_rect, CornerRadius::same(6), BTN_SOFT_BG);
+                    }
+                    let c = close_rect.center();
+                    let d = 4.8_f32;
+                    let st = Stroke::new(
+                        1.6_f32,
+                        if close_resp.hovered() {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        },
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                        st,
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                        st,
+                    );
+                    if close_resp.clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                 }
 
                 ui.add_space(12.0);
@@ -5730,6 +5961,15 @@ const MAX_FONTCONFIG_CJK_CANDIDATES: usize = 32;
 #[cfg(not(target_os = "windows"))]
 const FC_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
 
+/// fontconfig encodes a variable-font instance in the upper 16 bits of `%{index}`
+/// (`namedinstance << 16 | face_index`), while `ab_glyph` only understands a plain
+/// face index inside a collection. Mask the instance off so a fontconfig hit like
+/// `262146` (Noto Sans CJK SC Regular) resolves to face 2 instead of being rejected.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn normalize_fc_index(index: u32) -> u32 {
+    index & 0xffff
+}
+
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
     let mut seen = std::collections::HashSet::new();
@@ -5745,6 +5985,7 @@ fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
         let Ok(index) = raw_index.trim().parse::<u32>() else {
             continue;
         };
+        let index = normalize_fc_index(index);
         let key = (path.to_owned(), index);
         if seen.insert(key.clone()) {
             out.push(key);
@@ -5757,10 +5998,10 @@ fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
+fn query_fontconfig_sorted(pattern: &str) -> Vec<(String, u32)> {
     use std::io::Read as _;
     let Ok(mut child) = std::process::Command::new("fc-match")
-        .args(["-s", "-f", "%{file}\t%{index}\n", "sans-serif:lang=zh-cn"])
+        .args(["-s", "-f", "%{file}\t%{index}\n", pattern])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -5813,6 +6054,16 @@ fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
     parse_fc_match_output(&text)
 }
 
+#[cfg(not(target_os = "windows"))]
+fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
+    query_fontconfig_sorted("sans-serif:lang=zh-cn")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_fontconfig_symbol_candidates() -> Vec<(String, u32)> {
+    query_fontconfig_sorted(":charset=2192")
+}
+
 fn try_load_cjk_font_bytes(bytes: Vec<u8>, index: u32) -> Option<FontData> {
     use ab_glyph::{Font as _, GlyphId};
     let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).ok()?;
@@ -5831,6 +6082,22 @@ fn try_load_cjk_font_bytes(bytes: Vec<u8>, index: u32) -> Option<FontData> {
 fn try_load_cjk_font(path: &str, index: u32) -> Option<FontData> {
     let bytes = std::fs::read(path).ok()?;
     try_load_cjk_font_bytes(bytes, index)
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn try_load_symbol_font(path: &str, index: u32) -> Option<FontData> {
+    use ab_glyph::{Font as _, GlyphId};
+    let bytes = std::fs::read(path).ok()?;
+    let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).ok()?;
+    for ch in ['\u{2192}', '\u{2190}'] {
+        let gid = font.glyph_id(ch);
+        if gid == GlyphId(0) || font.outline_glyph(gid.with_scale(16.0)).is_none() {
+            return None;
+        }
+    }
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
+    Some(data)
 }
 
 fn install_light_theme_and_fonts(ctx: &egui::Context) {
@@ -5943,6 +6210,29 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
     }
     if !loaded {
         tracing::warn!("no usable CJK font found; Chinese text may render as tofu");
+    }
+    // egui's bundled fonts lack the arrows (U+2190/U+2192) used by wizard
+    // labels; the CJK font picked above often lacks them too (e.g.
+    // DroidSansFallbackFull). Append a system symbol font as a last resort.
+    #[cfg(not(target_os = "windows"))]
+    if loaded {
+        for (path, index) in query_fontconfig_symbol_candidates() {
+            if let Some(data) = try_load_symbol_font(&path, index) {
+                tracing::info!("loaded symbol font: {path} (index={index})");
+                fonts.font_data.insert("symbols".into(), Arc::new(data));
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .push("symbols".into());
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .push("symbols".into());
+                break;
+            }
+        }
     }
     ctx.set_fonts(fonts);
 }
@@ -6395,22 +6685,34 @@ mod tests {
     fn clamped_window_size_adapts_across_dpi_work_areas() {
         // Unknown work area keeps desired size unchanged.
         assert_eq!(
-            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], None),
+            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], None, false),
             [WIN_W, WIN_H_SETTINGS]
         );
         // 1080p @ 100% (work area ~1920x1040): fits without clamping.
         assert_eq!(
-            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], Some([1920.0, 1040.0])),
+            clamped_window_size_for_work_area(
+                [WIN_W, WIN_H_SETTINGS],
+                Some([1920.0, 1040.0]),
+                false
+            ),
             [WIN_W, WIN_H_SETTINGS]
         );
-        // 1080p @ 150% (work area ~1280x693): clamps height to work_h - 24.
+        // 1080p @ 150% (work area ~1280x693): clamps height to work_h - 24 (or -64 with native titlebar).
         assert_eq!(
-            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], Some([1280.0, 693.0])),
+            clamped_window_size_for_work_area(
+                [WIN_W, WIN_H_SETTINGS],
+                Some([1280.0, 693.0]),
+                false
+            ),
             [WIN_W, 669.0]
+        );
+        assert_eq!(
+            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], Some([1280.0, 693.0]), true),
+            [WIN_W, 629.0]
         );
         // 1080p @ 250% or tiny logical viewport (work area 420x400): clamps both axes.
         assert_eq!(
-            clamped_window_size_for_work_area([WIN_W, WIN_H_LOGIN], Some([420.0, 400.0])),
+            clamped_window_size_for_work_area([WIN_W, WIN_H_LOGIN], Some([420.0, 400.0]), false),
             [396.0, 384.0]
         );
     }
@@ -6459,6 +6761,17 @@ malformed-line
                 (MAX_FONTCONFIG_CJK_CANDIDATES - 1) as u32
             )
         );
+    }
+
+    #[test]
+    fn normalize_fc_index_strips_variable_font_instance_bits() {
+        // Noto Sans CJK SC Regular: namedinstance 4, face 2 -> 262146.
+        assert_eq!(normalize_fc_index(262146), 2);
+        assert_eq!(normalize_fc_index(262144), 0);
+        assert_eq!(normalize_fc_index(131073), 1);
+        // Plain collection indices (no instance bits) pass through unchanged.
+        assert_eq!(normalize_fc_index(2), 2);
+        assert_eq!(normalize_fc_index(0), 0);
     }
 
     #[test]

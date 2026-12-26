@@ -51,9 +51,16 @@ pub const fn is_pc_device_type(device_type: u32) -> bool {
     )
 }
 
+/// Schema version for one-shot migrations on loaded `config.json` files:
+/// - `v2`: On Windows 10 (`default_native_titlebar() == true`), migrate legacy
+///   `"native_titlebar": false` written by pre-v2.5.0 builds to `true` once,
+///   while preserving any explicit user toggle thereafter (P2-H1).
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub config_version: u32,
     pub receive_dir: PathBuf,
     pub auto_start: bool,
     pub show_tray_icon: bool,
@@ -138,6 +145,7 @@ impl Default for AppConfig {
                 }
             });
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             receive_dir: paths::default_receive_dir(),
             auto_start: true,
             show_tray_icon: true,
@@ -244,9 +252,41 @@ fn backup_unreadable_config(path: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
+fn migrate_loaded_config(cfg: &mut AppConfig, win10_default_native_titlebar: bool) {
+    if cfg.config_version < 2 {
+        if win10_default_native_titlebar && !cfg.native_titlebar {
+            cfg.native_titlebar = true;
+        }
+        cfg.config_version = CURRENT_CONFIG_VERSION;
+    }
+}
+
+fn parse_and_migrate_config_with(
+    bytes: &[u8],
+    win10_default_native_titlebar: bool,
+) -> serde_json::Result<AppConfig> {
+    let mut cfg = serde_json::from_slice::<AppConfig>(bytes)?;
+    // Legacy pre-v2.5.0 JSON files omit `config_version`; serde's
+    // struct `#[serde(default)]` would fill `CURRENT_CONFIG_VERSION`,
+    // so inspect the raw JSON for an explicit `config_version` key (FA-H1).
+    let has_explicit_version = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("config_version").and_then(|n| n.as_u64()))
+        .is_some();
+    if !has_explicit_version {
+        cfg.config_version = 0;
+    }
+    migrate_loaded_config(&mut cfg, win10_default_native_titlebar);
+    Ok(cfg)
+}
+
+fn parse_and_migrate_config(bytes: &[u8]) -> serde_json::Result<AppConfig> {
+    parse_and_migrate_config_with(bytes, default_native_titlebar())
+}
+
 fn load_from_path(path: &std::path::Path) -> AppConfig {
     match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
+        Ok(bytes) => match parse_and_migrate_config(&bytes) {
             Ok(cfg) => cfg,
             Err(err) => {
                 let backup = backup_corrupt_config(path, &bytes);
@@ -441,7 +481,7 @@ impl AppConfig {
         let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let disk = std::fs::read(&path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
+            .and_then(|bytes| parse_and_migrate_config(&bytes).ok());
         let merged = merge(self.clone(), disk.as_ref());
         save_to_path(&path, &merged)?;
         Ok(merged)
@@ -454,7 +494,7 @@ impl AppConfig {
         let path = paths::config_file();
         let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+            Ok(bytes) => match parse_and_migrate_config(&bytes) {
                 Ok(cfg) => cfg,
                 Err(err) => {
                     tracing::warn!(
@@ -489,7 +529,7 @@ impl AppConfig {
         let path = paths::config_file();
         let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+            Ok(bytes) => match parse_and_migrate_config(&bytes) {
                 Ok(cfg) => cfg,
                 Err(err) => {
                     tracing::warn!(
@@ -520,7 +560,7 @@ impl AppConfig {
         let path = paths::config_file();
         let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+            Ok(bytes) => match parse_and_migrate_config(&bytes) {
                 Ok(cfg) => cfg,
                 Err(err) => {
                     tracing::warn!(
@@ -551,7 +591,7 @@ impl AppConfig {
         let path = paths::config_file();
         let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+            Ok(bytes) => match parse_and_migrate_config(&bytes) {
                 Ok(cfg) => cfg,
                 Err(err) => {
                     tracing::warn!(
@@ -715,5 +755,39 @@ mod tests {
         // Global toggle off overrides allow-list.
         cfg.clipboard_sync_enabled = false;
         assert!(!cfg.clipboard_allows_peer("inst-a", "Xiaomi 17 Pro"));
+    }
+
+    #[test]
+    fn win10_legacy_config_migrates_native_titlebar_once_and_respects_user_override() {
+        let mut legacy: AppConfig =
+            serde_json::from_str(r#"{"native_titlebar":false,"setup_completed":true}"#).unwrap();
+        legacy.config_version = 0;
+        migrate_loaded_config(&mut legacy, true);
+        assert!(legacy.native_titlebar);
+        assert_eq!(legacy.config_version, CURRENT_CONFIG_VERSION);
+
+        legacy.native_titlebar = false;
+        migrate_loaded_config(&mut legacy, true);
+        assert!(!legacy.native_titlebar);
+
+        let mut win11_legacy: AppConfig =
+            serde_json::from_str(r#"{"native_titlebar":false}"#).unwrap();
+        win11_legacy.config_version = 0;
+        migrate_loaded_config(&mut win11_legacy, false);
+        assert!(!win11_legacy.native_titlebar);
+        assert_eq!(win11_legacy.config_version, CURRENT_CONFIG_VERSION);
+
+        // Regression for FA-H1: partial disk save helpers parse legacy JSON via
+        // `parse_and_migrate_config_with` so Win10 migration is never lost when
+        // window position / counters are saved before a full config save.
+        let legacy_raw = br#"{"native_titlebar":false,"setup_completed":true}"#;
+        let mut parsed = parse_and_migrate_config_with(legacy_raw, true).unwrap();
+        assert!(parsed.native_titlebar);
+        assert_eq!(parsed.config_version, CURRENT_CONFIG_VERSION);
+        parsed.settings_window_pos = Some([100.0, 200.0]);
+        let roundtripped =
+            parse_and_migrate_config_with(&serde_json::to_vec(&parsed).unwrap(), true).unwrap();
+        assert!(roundtripped.native_titlebar);
+        assert_eq!(roundtripped.settings_window_pos, Some([100.0, 200.0]));
     }
 }

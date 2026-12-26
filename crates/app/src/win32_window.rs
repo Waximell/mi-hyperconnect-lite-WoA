@@ -60,7 +60,6 @@ mod imp {
         fn AttachConsole(pid: u32) -> i32;
         fn SetProcessDpiAwarenessContext(value: isize) -> i32;
         fn SetProcessDPIAware() -> i32;
-        fn GetSystemMetrics(n_index: i32) -> i32;
         fn SystemParametersInfoW(
             ui_action: u32,
             ui_param: u32,
@@ -71,6 +70,12 @@ mod imp {
         fn MonitorFromPoint(pt: Point, flags: u32) -> isize;
         fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
         fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+        fn EnumDisplayMonitors(
+            hdc: isize,
+            lprc_clip: *const Rect,
+            lpfn_enum: unsafe extern "system" fn(isize, isize, *mut Rect, isize) -> i32,
+            dw_data: isize,
+        ) -> i32;
     }
 
     #[link(name = "shcore")]
@@ -83,9 +88,9 @@ mod imp {
         ) -> i32;
     }
 
-    /// System DPI scale factor (1.0 at 96 DPI); fallback when the
-    /// per-monitor query below is unavailable.
-    fn system_dpi_scale() -> f32 {
+    /// System DPI scale factor (1.0 at 96 DPI); matches the logical-point
+    /// coordinate space used by winit `with_position([x, y])` at window creation.
+    pub fn system_dpi_scale() -> f32 {
         // SAFETY: `GetDpiForSystem` takes no arguments and has no preconditions.
         let dpi = unsafe { GetDpiForSystem() };
         (dpi as f32 / 96.0).max(1.0)
@@ -189,46 +194,75 @@ mod imp {
     }
 
     pub fn clamp_pos_to_virtual_screen(pos: [f32; 2], win_w: f32, win_h: f32) -> Option<[f32; 2]> {
-        const SM_XVIRTUALSCREEN: i32 = 76;
-        const SM_YVIRTUALSCREEN: i32 = 77;
-        const SM_CXVIRTUALSCREEN: i32 = 78;
-        const SM_CYVIRTUALSCREEN: i32 = 79;
         let [x, y] = pos;
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        // `GetSystemMetrics` returns physical pixels (per-monitor-v2 aware),
-        // while `pos`/`win_w`/`win_h` are egui logical points: divide by a
-        // DPI scale to compare in logical space. Use the scale of the
-        // monitor nearest the saved position (estimated in physical pixels
-        // via the system scale) so mixed-scaling setups clamp against the
-        // target display; `GetDpiForSystem` remains the fallback inside
-        // `dpi_scale_for_point`.
-        let sys_scale = system_dpi_scale();
-        let scale = dpi_scale_for_point(Point {
-            x: (x * sys_scale).round() as i32,
-            y: (y * sys_scale).round() as i32,
-        });
-        // SAFETY: `GetSystemMetrics` takes plain integer metric indices and has no preconditions.
-        let (vx, vy, vw, vh) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN) as f32 / scale,
-                GetSystemMetrics(SM_YVIRTUALSCREEN) as f32 / scale,
-                GetSystemMetrics(SM_CXVIRTUALSCREEN) as f32 / scale,
-                GetSystemMetrics(SM_CYVIRTUALSCREEN) as f32 / scale,
+        // Enumerate every monitor's physical work area and convert it using the
+        // system DPI scale that winit uses when interpreting `with_position([x, y])`
+        // at window creation time (P2-H2). This avoids dividing a mixed-DPI
+        // `SM_*VIRTUALSCREEN` bounding box by a single monitor's scale.
+        unsafe extern "system" fn enum_proc(
+            hmon: isize,
+            _hdc: isize,
+            _rc: *mut Rect,
+            lparam: isize,
+        ) -> i32 {
+            let mut mi = MonitorInfo {
+                cb_size: core::mem::size_of::<MonitorInfo>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `mi` has its exact `cb_size` and `hmon` is a valid monitor handle from Windows.
+            if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+                // SAFETY: `lparam` points to the caller's stack-allocated `Vec<Rect>` for the
+                // duration of the synchronous `EnumDisplayMonitors` call.
+                let out = unsafe { &mut *(lparam as *mut Vec<Rect>) };
+                out.push(mi.rc_work);
+            }
+            1
+        }
+        let mut work_rects: Vec<Rect> = Vec::with_capacity(4);
+        // SAFETY: `enum_proc` only pushes into `work_rects` while `EnumDisplayMonitors` runs synchronously.
+        let _ = unsafe {
+            EnumDisplayMonitors(
+                0,
+                core::ptr::null(),
+                enum_proc,
+                (&mut work_rects as *mut Vec<Rect>) as isize,
             )
         };
-        if vw < 200.0 || vh < 200.0 {
+        if work_rects.is_empty() {
             return Some(pos);
         }
-        let margin = 40.0;
-        let max_x = (vx + vw - win_w.min(vw * 0.5).max(margin)).max(vx);
-        let max_y = (vy + vh - win_h.min(vh * 0.5).max(margin)).max(vy);
-        if x < vx - win_w + margin || x > vx + vw - margin || y < vy - 10.0 || y > vy + vh - margin
-        {
-            return None;
+        let sys_scale = system_dpi_scale();
+        let margin = 40.0_f32;
+        // Find a monitor whose logical work area contains (or nearly contains) the saved
+        // top-left corner, preferring exact containment and clamping to that monitor's work area.
+        let mut best: Option<(f32, [f32; 2])> = None;
+        for rc in work_rects {
+            let vx = rc.left as f32 / sys_scale;
+            let vy = rc.top as f32 / sys_scale;
+            let vw = (rc.right - rc.left) as f32 / sys_scale;
+            let vh = (rc.bottom - rc.top) as f32 / sys_scale;
+            if vw < 200.0 || vh < 200.0 {
+                continue;
+            }
+            let max_x = (vx + vw - win_w.min(vw * 0.5).max(margin)).max(vx);
+            let max_y = (vy + vh - win_h.min(vh * 0.5).max(margin)).max(vy);
+            if x >= vx - win_w + margin
+                && x <= vx + vw - margin
+                && y >= vy - 10.0
+                && y <= vy + vh - margin
+            {
+                let cx = x.clamp(vx, max_x);
+                let cy = y.clamp(vy, max_y);
+                let dist = (cx - x).hypot(cy - y);
+                if best.is_none_or(|(best_d, _)| dist < best_d) {
+                    best = Some((dist, [cx, cy]));
+                }
+            }
         }
-        Some([x.clamp(vx, max_x), y.clamp(vy, max_y)])
+        best.map(|(_, p)| p)
     }
 
     /// Enable Per-Monitor V2 DPI awareness so Win32 tray popups and layered bitmaps
@@ -320,8 +354,13 @@ mod imp {
 pub use imp::{
     apply_rounded_corners, attach_parent_console, begin_drag, clamp_pos_to_virtual_screen,
     enable_dpi_awareness, focus_existing_window_by_title, primary_work_area_logical_size,
-    window_work_area_logical_size,
+    system_dpi_scale, window_work_area_logical_size,
 };
+
+#[cfg(not(target_os = "windows"))]
+pub fn system_dpi_scale() -> f32 {
+    1.0
+}
 
 #[cfg(not(target_os = "windows"))]
 pub fn primary_work_area_logical_size() -> Option<[f32; 2]> {

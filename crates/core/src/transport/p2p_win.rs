@@ -1782,6 +1782,85 @@ mod imp {
         Ok(())
     }
 
+    /// Initiates an outbound `PhysicalLink` upgrade from an active BLE session to Wi-Fi Direct /
+    /// P2P SoftAP (`medium = P2P`).
+    pub async fn upgrade_ble_to_p2p(
+        session: &Session,
+        wlan_iface: String,
+        own_mac: String,
+        timeout: std::time::Duration,
+    ) -> crate::Result<()> {
+        let mut events = session.events();
+        let query = crate::protocol::messages::upgrade::query(
+            &own_mac,
+            crate::protocol::messages::upgrade::UpgradeMedium::P2p,
+        );
+        let full = session.begin_link_upgrade(&query, timeout).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let res: crate::Result<()> = async {
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    bail!("等待手机开启 Wi-Fi 直连热点超时");
+                }
+                match tokio::time::timeout(remaining, events.recv()).await {
+                    Ok(Ok(SessionEvent::LinkUpgrade {
+                        full: ev_full,
+                        outgoing: true,
+                        frame,
+                        ..
+                    })) if ev_full == full => {
+                        let offer = UpgradeOffer::decode(&frame)
+                            .context("decode BLE->P2P ServerAvailable")?
+                            .context("BLE->P2P ServerAvailable missing Wi-Fi Direct credentials")?;
+                        ensure!(
+                            offer.medium.is_p2p(),
+                            "phone replied with non-P2P upgrade medium ({:?})",
+                            offer.medium
+                        );
+                        handle_offer(session, full, offer, wlan_iface, own_mac, timeout, events)
+                            .await?;
+                        // Wait briefly for `PhysicalActor` to flip `session.link_kind()` to `Direct`.
+                        let wait_direct = tokio::time::Instant::now() + Duration::from_secs(10);
+                        while session.link_kind() != Some(LinkKind::Direct) {
+                            if session.is_closed() {
+                                bail!("BLE session closed during Wi-Fi Direct promotion");
+                            }
+                            if tokio::time::Instant::now() >= wait_direct {
+                                bail!("Wi-Fi Direct link did not become active in time");
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        return Ok(());
+                    }
+                    Ok(Ok(SessionEvent::LinkUpgradeFailed {
+                        full: ev_full,
+                        reason,
+                    })) if ev_full == full => {
+                        bail!("手机拒绝或取消了 Wi-Fi 直连升级：{reason}");
+                    }
+                    Ok(Ok(SessionEvent::Disconnected(reason))) => {
+                        bail!("蓝牙会话在升级 Wi-Fi 直连期间断开：{reason}");
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => {
+                        bail!("session event stream closed during Wi-Fi Direct upgrade");
+                    }
+                    Ok(Ok(_)) => continue,
+                    Err(_) => {
+                        bail!("等待手机开启 Wi-Fi 直连热点超时");
+                    }
+                }
+            }
+        }
+        .await;
+        if res.is_err() {
+            // Ensure `UpgradeState::Client` is cleared on every failure exit path (DS-L2).
+            let _ = session.cancel_link_upgrade(full).await;
+        }
+        res
+    }
+
     pub fn spawn_inbound_p2p_handler(
         session: Session,
         wlan_iface: String,
@@ -1929,6 +2008,15 @@ mod imp {
         None
     }
 
+    pub async fn upgrade_ble_to_p2p(
+        _session: &Session,
+        _wlan_iface: String,
+        _own_mac: String,
+        _timeout: std::time::Duration,
+    ) -> crate::Result<()> {
+        anyhow::bail!("BLE -> Wi-Fi Direct upgrade is not implemented on this platform yet")
+    }
+
     pub fn spawn_inbound_p2p_handler(
         _session: Session,
         _wlan_iface: String,
@@ -1938,7 +2026,9 @@ mod imp {
     }
 }
 
-pub use imp::{cleanup_stale_p2p_state, detect_windows_wlan, spawn_inbound_p2p_handler};
+pub use imp::{
+    cleanup_stale_p2p_state, detect_windows_wlan, spawn_inbound_p2p_handler, upgrade_ble_to_p2p,
+};
 
 /// Helper for tests and diagnostics.
 pub const DEFAULT_P2P_JOIN_TIMEOUT: Duration = Duration::from_secs(14);

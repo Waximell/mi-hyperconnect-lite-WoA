@@ -20,4 +20,5 @@ pub use identity::{
 pub use mi_proto as protocol;
 pub use proximity::{BleDevice, WifiCapabilities};
 pub use session::{ConnectOptions, LinkKind, Session};
+pub use transport::ble;
 pub use transport::discovery;

@@ -305,9 +305,20 @@ mod tests {
 
     #[test]
     fn unparseable_system_proxy_does_not_block_login_client() {
+        // Ensure `reqwest` keeps the `socks` feature enabled so SOCKS5 system proxies
+        // never silently degrade to direct connections (#5 / V250-H01).
+        assert!(
+            reqwest::Proxy::all("socks5h://127.0.0.1:10808").is_ok(),
+            "reqwest must support socks5h:// proxies"
+        );
         // A malformed proxy value is ignored (direct-connection fallback);
         // a well-formed one and no proxy at all also build fine.
-        for proxy_url in [None, Some("http://127.0.0.1:7890"), Some("://not a proxy")] {
+        for proxy_url in [
+            None,
+            Some("http://127.0.0.1:7890"),
+            Some("socks5h://127.0.0.1:10808"),
+            Some("://not a proxy"),
+        ] {
             apply_proxy_url(Client::builder().https_only(true), proxy_url)
                 .build()
                 .unwrap_or_else(|err| panic!("client builds for {proxy_url:?}: {err}"));

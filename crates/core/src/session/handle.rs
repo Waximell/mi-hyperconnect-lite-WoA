@@ -94,6 +94,63 @@ impl Session {
         }
     }
 
+    /// Opens an authenticated Lyra session over BLE GATT to `device`.
+    pub async fn connect_ble(
+        account: &Account,
+        device: &crate::ble::BleDevice,
+        options: ConnectOptions,
+    ) -> Result<Self> {
+        let timeout = options.timeout;
+        let channel = crate::transport::ble::connect_gatt(device.bt_address, timeout)
+            .await
+            .with_context(|| format!("connect BLE GATT to {} ({})", device.name, device.address))?;
+        let link = crate::transport::ble::BleLink::new(device.address.clone(), channel);
+        let endpoint = DeviceEndpoint {
+            local_ip: Ipv4Addr::UNSPECIFIED,
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            name: device.name.clone(),
+            device_type: u32::from(device.advertisement.device_type),
+            instance: format!("ble:{}", device.address),
+        };
+        let (session, waiting) = Self::start_link(account, &endpoint, options, Box::new(link))?;
+        match tokio::time::timeout(timeout, waiting).await {
+            Ok(Ok(Ok(()))) => Ok(session),
+            Ok(Ok(Err(err))) => {
+                let _ = session.close().await;
+                Err(err)
+            }
+            Ok(Err(_)) => {
+                let _ = session.close().await;
+                anyhow::bail!("BLE connection ended before Networking came online")
+            }
+            Err(_) => {
+                let _ = session.close().await;
+                anyhow::bail!("BLE connection timed out waiting for Networking response");
+            }
+        }
+    }
+
+    /// Accepts an inbound authenticated Lyra session over an already-open BLE GATT server channel.
+    pub fn accept_ble(
+        account: &Account,
+        peer_address: String,
+        peer_name: String,
+        channel: crate::transport::ble::BleChannel,
+        options: ConnectOptions,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        let link = crate::transport::ble::BleLink::new(peer_address.clone(), channel);
+        let endpoint = DeviceEndpoint {
+            local_ip: Ipv4Addr::UNSPECIFIED,
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            name: peer_name,
+            device_type: 1,
+            instance: format!("ble-in:{peer_address}"),
+        };
+        Self::start_link_with_role(account, &endpoint, options, Box::new(link), true)
+    }
+
     /// Accepts an inbound authenticated Lyra session over an already-accepted LAN KCP link
     /// (used for experimental LAN PC-to-PC transfers).
     pub fn accept_lan(

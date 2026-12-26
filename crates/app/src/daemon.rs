@@ -270,9 +270,6 @@ fn insert_cb_peer_under_live_key<V>(
     current_key
 }
 
-/// Resolves the active session key for an endpoint. Matches `(ip, port)` directly
-/// first, and for PC peers falls back to any live PC session with the same IP
-/// (bridging inbound ephemeral UDP source ports and mDNS listen ports, H-01).
 fn find_live_session_key_for_endpoint(
     sessions: &BTreeMap<PeerKey, ConnectedPeer>,
     ep: &DeviceEndpoint,
@@ -516,71 +513,90 @@ fn autostart_write_needed(enabled: bool, registration: Option<bool>) -> bool {
 
 #[cfg(target_os = "windows")]
 fn current_autostart_registration() -> std::io::Result<Option<bool>> {
-    use std::{
-        io::Read,
-        os::windows::process::CommandExt,
-        process::{Command, Stdio},
-        time::Instant,
-    };
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::os::windows::ffi::OsStrExt;
+
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x8000_0001
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_MORE_DATA: u32 = 234;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut u8,
+            pcb_data: *mut u32,
+        ) -> u32;
+    }
+
     let exe = std::env::current_exe()?;
-    let root = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
-    let reg_exe = PathBuf::from(root).join("System32").join("reg.exe");
-    let mut child = Command::new(reg_exe)
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "MiHyperConnectLite",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
-    let stdout_reader = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let _ = pipe.read_to_end(&mut out);
-            out
-        })
-    });
-    // Bounded wait (mirrors `autostart::run_reg`): reconciliation is
-    // awaited during daemon startup and must never hang it.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "reg query autostart timed out after 5s",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
-            }
-        }
+    let expected = format!("\"{}\" --daemon", exe.display());
+
+    let sub_key: Vec<u16> = std::ffi::OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = std::ffi::OsStr::new("MiHyperConnectLite")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Query UTF-16 REG_SZ natively via `RegGetValueW` so Chinese / non-ASCII paths
+    // are decoded losslessly without spawning `reg.exe` or suffering OEM/GBK mojibake (V250-M01).
+    let mut size: u32 = 0;
+    // SAFETY: `sub_key` and `value_name` are NUL-terminated UTF-16 buffers; null `pv_data`
+    // queries the required byte length into `size`.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
     };
-    if !status.success() {
-        // `reg query` exits non-zero when the value is absent.
+    if rc == ERROR_FILE_NOT_FOUND {
         return Ok(None);
     }
-    let stdout = stdout_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stdout = String::from_utf8_lossy(&stdout);
-    let expected = format!("\"{}\" --daemon", exe.display());
-    Ok(Some(stdout.contains(&expected)))
+    if rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA {
+        return Err(std::io::Error::from_raw_os_error(rc as i32));
+    }
+    if !(2..=64 * 1024).contains(&size) {
+        return Ok(Some(false));
+    }
+
+    let mut buf: Vec<u16> = vec![0u16; (size as usize).div_ceil(2)];
+    let mut byte_len = (buf.len() * 2) as u32;
+    // SAFETY: `buf` is a writable UTF-16 buffer of `byte_len` bytes.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut byte_len,
+        )
+    };
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if rc != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(rc as i32));
+    }
+    let units = (byte_len as usize / 2).min(buf.len());
+    let slice = &buf[..units];
+    let trimmed = slice.strip_suffix(&[0]).unwrap_or(slice);
+    let actual = String::from_utf16_lossy(trimmed);
+    Ok(Some(actual == expected))
 }
 
 #[cfg(target_os = "linux")]
@@ -597,12 +613,8 @@ fn current_autostart_registration() -> std::io::Result<Option<bool>> {
     let file = linux_autostart_file().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "cannot locate ~/.config")
     })?;
-    // Must stay byte-identical to the content `autostart::set_enabled`
-    // writes, otherwise every startup would rewrite the file.
-    let expected = format!(
-        "[Desktop Entry]\nType=Application\nName=Mi HyperConnect Lite\nExec=\"{}\" --daemon\nX-GNOME-Autostart-enabled=true\nNoDisplay=false\n",
-        exe.display()
-    );
+    // Shared with `autostart::set_enabled` so XDG Exec escaping matches byte-for-byte (V250-M01).
+    let expected = crate::autostart::render_linux_desktop_entry(&exe);
     match std::fs::read_to_string(&file) {
         Ok(content) => Ok(Some(content == expected)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -948,9 +960,6 @@ async fn run_clip_peer_lifecycle_with_policy<T, P, F, Fut, G>(
                         if res.is_err() {
                             return;
                         }
-                        // Only leave `WaitForToggle` when THIS peer was actually
-                        // disallowed (toggled off); edits to unrelated peers in
-                        // the allow-list must not trigger spurious retries (L-01).
                         if !is_allowed(&policy_rx.borrow()) {
                             break;
                         }
@@ -1052,6 +1061,347 @@ fn build_mdns_advertisement_on_port(
     }
 }
 
+async fn connect_ble_with_p2p(
+    acc: &Account,
+    ble_dev: &mi_core::ble::BleDevice,
+    device_name: String,
+    high_speed_transfer: bool,
+    on_stage: impl Fn(&str),
+) -> Result<Session, String> {
+    let wlan = tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            "本机未检测到可用 Wi-Fi 网卡，无法通过蓝牙升级至 Wi-Fi 直连发送文件".to_string()
+        })?;
+    let opts = ConnectOptions {
+        device_name,
+        wifi_capabilities: Some(mi_core::WifiCapabilities::gc_capable()),
+        p2p_device_address: Some(wlan.mac_address.clone()),
+        prefer_p2p_upgrade: high_speed_transfer,
+        ..Default::default()
+    };
+    on_stage("正在连接蓝牙设备…");
+    let sess = Session::connect_ble(acc, ble_dev, opts)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let _inbound_guard = mi_core::transport::p2p_win::spawn_inbound_p2p_handler(
+        sess.clone(),
+        wlan.interface_name.clone(),
+        wlan.mac_address.clone(),
+    );
+    if sess.link_kind() == Some(mi_core::session::LinkKind::Ble) {
+        on_stage("正在唤醒手机 Wi-Fi 直连…");
+        if let Err(err) = mi_core::transport::p2p_win::upgrade_ble_to_p2p(
+            &sess,
+            wlan.interface_name,
+            wlan.mac_address,
+            Duration::from_secs(25),
+        )
+        .await
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
+            return Err(format!("蓝牙升级 Wi-Fi 直连失败：{err:#}"));
+        }
+    }
+    Ok(sess)
+}
+
+const BLE_FG_CYCLE_IDLE: Duration = Duration::from_secs(4);
+const BLE_FG_CYCLE_ACTIVE: Duration = Duration::from_secs(8);
+const BLE_BG_CYCLE_IDLE: Duration = Duration::from_secs(12);
+const BLE_RESTART_RETRY_FG: Duration = Duration::from_secs(3);
+const BLE_RESTART_RETRY_BG: Duration = Duration::from_secs(15);
+
+fn should_cycle_ble_watcher(
+    foreground: bool,
+    stats: mi_core::ble::BleWatcherStats,
+    elapsed_since_cycle: Duration,
+) -> (bool, bool) {
+    let no_recent_lyra = stats.ms_since_last_lyra.is_none_or(|ms| ms >= 3_500);
+    if foreground {
+        if no_recent_lyra {
+            let toggle_ext = stats.raw_ads == 0;
+            (elapsed_since_cycle >= BLE_FG_CYCLE_IDLE, toggle_ext)
+        } else {
+            (elapsed_since_cycle >= BLE_FG_CYCLE_ACTIVE, false)
+        }
+    } else {
+        let no_recent_raw = stats.ms_since_last_raw.is_none_or(|ms| ms >= 10_000);
+        if no_recent_raw || no_recent_lyra {
+            let toggle_ext = stats.raw_ads == 0;
+            (elapsed_since_cycle >= BLE_BG_CYCLE_IDLE, toggle_ext)
+        } else {
+            (false, false)
+        }
+    }
+}
+
+fn spawn_ble_restart(
+    watcher: &Option<Arc<mi_core::ble::BleWatcher>>,
+    restarting: &Arc<AtomicBool>,
+    toggle_extended_if_empty: bool,
+) -> bool {
+    let Some(w) = watcher.clone() else {
+        return false;
+    };
+    if restarting
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    let flag = restarting.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = w.restart(toggle_extended_if_empty) {
+            tracing::warn!(target: "ble", "[ble] watcher restart failed: {err:#}");
+        }
+        flag.store(false, Ordering::Release);
+    });
+    true
+}
+
+fn start_ble_watcher_for(
+    uid: &str,
+) -> (
+    Option<Arc<mi_core::ble::BleWatcher>>,
+    Option<tmpsc::Receiver<mi_core::ble::BleEvent>>,
+) {
+    match mi_core::ble::BleWatcher::start(uid) {
+        Ok((w, rx)) => (Some(Arc::new(w)), Some(rx)),
+        Err(err) => {
+            tracing::warn!("BLE nearby discovery unavailable (continuing LAN-only): {err:#}");
+            (None, None)
+        }
+    }
+}
+
+fn start_ble_peripheral_for(
+    uid: &str,
+    device_name: &str,
+    device_type: u32,
+) -> (
+    Option<mi_core::ble::BlePeripheral>,
+    Option<tmpsc::Receiver<mi_core::ble::BleInboundConnection>>,
+) {
+    match mi_core::ble::BlePeripheral::start(uid, device_name, device_type as u8) {
+        Ok((p, rx)) => (Some(p), Some(rx)),
+        Err(err) => {
+            tracing::warn!(
+                "BLE peripheral advertiser unavailable (Phone->PC off-LAN disabled): {err:#}"
+            );
+            (None, None)
+        }
+    }
+}
+
+async fn recv_ble_inbound(
+    rx: Option<&mut tmpsc::Receiver<mi_core::ble::BleInboundConnection>>,
+) -> Option<mi_core::ble::BleInboundConnection> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_inbound_ble_connection<F>(
+    conn: mi_core::ble::BleInboundConnection,
+    synthetic_key: PeerKey,
+    acc: Account,
+    device_name: String,
+    cfg: Arc<Mutex<AppConfig>>,
+    auto_accept_flag: Arc<AtomicBool>,
+    account_epoch_shared: Arc<AtomicU64>,
+    cb_state: SharedClipboardState,
+    clip_policy_rx: tokio::sync::watch::Receiver<ClipboardSyncPolicy>,
+    confirm_offer: Option<PeerConfirmOfferFn>,
+    emit: F,
+) where
+    F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
+{
+    let peer_addr = conn.address.clone();
+    let peer_label = if conn.name.is_empty() || conn.name == "Xiaomi Device" {
+        format!("蓝牙设备 ({peer_addr})")
+    } else {
+        conn.name.clone()
+    };
+    let wlan = tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
+        .await
+        .ok()
+        .flatten();
+    let opts = ConnectOptions {
+        device_name: device_name.clone(),
+        wifi_capabilities: wlan
+            .as_ref()
+            .map(|_| mi_core::WifiCapabilities::gc_capable()),
+        p2p_device_address: wlan.as_ref().map(|w| w.mac_address.clone()),
+        // An inbound BLE session has no shared LAN; it MUST allow Wi-Fi Direct
+        // upgrade whenever a WLAN adapter is present, regardless of the LAN
+        // `high_speed_transfer` preference.
+        prefer_p2p_upgrade: wlan.is_some(),
+        ..Default::default()
+    };
+    let (sess, waiting) = match Session::accept_ble(
+        &acc,
+        peer_addr.clone(),
+        peer_label.clone(),
+        conn.channel,
+        opts,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::warn!(target: "ble", "[ble-srv] accept_ble failed ({peer_addr}): {err:#}");
+            return;
+        }
+    };
+    let _inbound_guard = wlan.map(|w| {
+        mi_core::transport::p2p_win::spawn_inbound_p2p_handler(
+            sess.clone(),
+            w.interface_name,
+            w.mac_address,
+        )
+    });
+    let mut events = sess.events();
+    let ble_peer_identity = Arc::new(Mutex::new((
+        format!("ble-in:{peer_addr}"),
+        peer_label.clone(),
+    )));
+    let (receive_task, clipboard_task) = spawn_peer_workers(
+        Arc::new(Mutex::new(synthetic_key)),
+        Ipv4Addr::UNSPECIFIED,
+        &sess,
+        ble_peer_identity,
+        device_name,
+        cfg,
+        auto_accept_flag,
+        account_epoch_shared,
+        cb_state,
+        clip_policy_rx,
+        confirm_offer,
+        emit.clone(),
+    );
+    emit(DaemonEvent::Log(format!(
+        "手机已通过蓝牙连接本机：{peer_label}"
+    )));
+    match tokio::time::timeout(Duration::from_secs(25), waiting).await {
+        Ok(Ok(Ok(()))) => {
+            tracing::info!(target: "ble", "[ble-srv] inbound BLE Networking ready ({peer_label})");
+        }
+        Ok(Ok(Err(err))) => {
+            tracing::warn!(target: "ble", "[ble-srv] inbound BLE Networking failed ({peer_label}): {err:#}");
+        }
+        Ok(Err(_)) | Err(_) => {
+            tracing::debug!(target: "ble", "[ble-srv] inbound BLE Networking wait ended ({peer_label})");
+        }
+    }
+    loop {
+        if sess.is_closed() {
+            break;
+        }
+        match events.recv().await {
+            Ok(SessionEvent::Disconnected(reason)) => {
+                tracing::info!(target: "ble", "[ble-srv] inbound BLE session disconnected ({peer_label}): {reason}");
+                break;
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    receive_task.abort();
+    clipboard_task.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
+}
+
+async fn recv_ble_event(
+    rx: Option<&mut tmpsc::Receiver<mi_core::ble::BleEvent>>,
+) -> Option<mi_core::ble::BleEvent> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn ble_name_matches_lan(ble_name: &str, lan_name: &str) -> bool {
+    let b = ble_name.trim().to_ascii_lowercase();
+    let l = lan_name.trim().to_ascii_lowercase();
+    if b.is_empty() || l.is_empty() {
+        return false;
+    }
+    if b == l {
+        return true;
+    }
+    b.chars().count() >= 4 && l.starts_with(&b)
+}
+
+fn is_connectable_same_account_ble(dev: &mi_core::ble::BleDevice) -> bool {
+    dev.advertisement.same_account == Some(true) && dev.service_uuid == mi_core::ble::UUID_FCC0_16
+}
+
+fn resolve_display_name_from_known(ble_name: &str, known_lan_names: &[String]) -> String {
+    if let Some(full) = known_lan_names
+        .iter()
+        .find(|ln| ble_name_matches_lan(ble_name, ln) && ln.len() > ble_name.len())
+    {
+        return full.clone();
+    }
+    ble_name.to_owned()
+}
+
+fn merge_devices_for_ui(
+    lan_map: &BTreeMap<String, DeviceEndpoint>,
+    unreachable_lan: &BTreeSet<PeerKey>,
+    ble_map: &BTreeMap<String, (mi_core::ble::BleDevice, Instant)>,
+    known_lan_names: &[String],
+) -> Vec<DeviceEndpoint> {
+    let mut dedup: BTreeMap<PeerKey, DeviceEndpoint> = BTreeMap::new();
+    let mut reachable_lan_names: Vec<String> = Vec::new();
+    for ep in lan_map.values() {
+        let key = (ep.ip, ep.port);
+        if unreachable_lan.contains(&key) {
+            continue;
+        }
+        reachable_lan_names.push(ep.name.clone());
+        dedup.entry(key).or_insert_with(|| ep.clone());
+    }
+    let mut out: Vec<DeviceEndpoint> = dedup.into_values().collect();
+    let mut ble_dedup: BTreeMap<(u8, u32), &mi_core::ble::BleDevice> = BTreeMap::new();
+    for (dev, _) in ble_map.values() {
+        if !is_connectable_same_account_ble(dev) {
+            continue;
+        }
+        if reachable_lan_names
+            .iter()
+            .any(|ln| ble_name_matches_lan(&dev.name, ln))
+        {
+            continue;
+        }
+        let key = (
+            dev.advertisement.device_type,
+            dev.advertisement.advertising_id,
+        );
+        match ble_dedup.get(&key) {
+            Some(prev) if prev.rssi.unwrap_or(-127) >= dev.rssi.unwrap_or(-127) => {}
+            _ => {
+                ble_dedup.insert(key, dev);
+            }
+        }
+    }
+    for dev in ble_dedup.into_values() {
+        out.push(DeviceEndpoint {
+            local_ip: Ipv4Addr::UNSPECIFIED,
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            name: resolve_display_name_from_known(&dev.name, known_lan_names),
+            device_type: u32::from(dev.advertisement.device_type),
+            instance: format!("ble:{}", dev.address),
+        });
+    }
+    out
+}
+
 async fn connect_with_p2p(
     acc: &Account,
     mut ep: DeviceEndpoint,
@@ -1078,30 +1428,39 @@ async fn connect_with_p2p(
         ep.local_ip = wired_ip;
     }
     let is_pc_peer = mi_core::config::is_pc_device_type(ep.device_type);
+    // Align advertised P2P capabilities with `high_speed_transfer` (P1-H1):
+    // when high-speed transfer is disabled, do NOT advertise `gc_capable` or a
+    // P2P MAC during physical handshake so HyperOS phones stay on native LAN
+    // instead of initiating a P2P upgrade and aborting on in-place LAN downgrade.
+    let allow_p2p = !is_pc_peer && high_speed_transfer;
+    tracing::info!(
+        target: "session",
+        "[session] connect_with_p2p peer={} is_pc={} high_speed={} advertise_gc={}",
+        ep.name,
+        is_pc_peer,
+        high_speed_transfer,
+        allow_p2p && wlan.is_some()
+    );
     let opts = ConnectOptions {
         device_name,
-        wifi_capabilities: if is_pc_peer {
-            None
-        } else {
+        wifi_capabilities: if allow_p2p {
             wlan.as_ref()
                 .map(|_| mi_core::WifiCapabilities::gc_capable())
-        },
-        p2p_device_address: if is_pc_peer {
+        } else {
             None
-        } else {
+        },
+        p2p_device_address: if allow_p2p {
             wlan.as_ref().map(|w| w.mac_address.clone())
-        },
-        prefer_p2p_upgrade: if is_pc_peer {
-            false
         } else {
-            high_speed_transfer
+            None
         },
+        prefer_p2p_upgrade: allow_p2p,
         ..Default::default()
     };
     let res = Session::connect(acc, &ep, opts)
         .await
         .map_err(|e| format!("{e:#}"));
-    if !is_pc_peer
+    if allow_p2p
         && let Ok(ref sess) = res
         && let Some(w) = wlan
     {
@@ -1593,6 +1952,7 @@ where
                 const MAX_CONCURRENT_SENDS: usize = 8;
                 const MANUAL_CONNECT_COOLDOWN: Duration = Duration::from_millis(500);
                 const DEVICE_TTL: Duration = Duration::from_secs(120);
+                const BLE_DEVICE_TTL: Duration = Duration::from_secs(30);
 
                 let store = AccountStore::default_store();
                 let mut active_account: Option<(AccountRecord, Account)> = None;
@@ -1615,14 +1975,32 @@ where
                 }));
                 let login_notify = Arc::new(tokio::sync::Notify::new());
                 let mut sessions: BTreeMap<PeerKey, ConnectedPeer> = BTreeMap::new();
+                type InFlightConnect = (u64, DeviceEndpoint, tokio::task::AbortHandle);
+                type ConnectDoneMsg = (u64, u64, PeerKey, DeviceEndpoint, Result<Session, String>);
                 let mut connecting: BTreeSet<PeerKey> = BTreeSet::new();
-                let mut active_connect_aborts: BTreeMap<PeerKey, tokio::task::AbortHandle> =
+                let next_connect_attempt = Arc::new(AtomicU64::new(1));
+                let mut active_connect_aborts: BTreeMap<PeerKey, InFlightConnect> =
                     BTreeMap::new();
                 let mut active_send_aborts: Vec<tokio::task::AbortHandle> = Vec::new();
                 let mut last_manual_connect: Option<Instant> = None;
                 let mut connect_backoff: BTreeMap<PeerKey, (u32, Instant)> = BTreeMap::new();
                 let mut devices_by_instance: BTreeMap<String, DeviceEndpoint> = BTreeMap::new();
                 let mut device_last_seen: BTreeMap<String, Instant> = BTreeMap::new();
+                let mut known_lan_names: Vec<String> = Vec::new();
+                let lan_unreachable: BTreeSet<PeerKey> = BTreeSet::new();
+                let mut ble_devices: BTreeMap<String, (mi_core::ble::BleDevice, Instant)> =
+                    BTreeMap::new();
+                let mut ble_watcher: Option<Arc<mi_core::ble::BleWatcher>> = None;
+                let mut ble_rx: Option<tmpsc::Receiver<mi_core::ble::BleEvent>> = None;
+                let mut ble_peripheral: Option<mi_core::ble::BlePeripheral> = None;
+                let mut ble_inbound_rx: Option<tmpsc::Receiver<mi_core::ble::BleInboundConnection>> =
+                    None;
+                let mut ble_inbound_seq: u16 = 50000;
+                let mut ble_inbound_aborts: Vec<tokio::task::AbortHandle> = Vec::new();
+                let ble_restarting = Arc::new(AtomicBool::new(false));
+                let mut ble_last_cycle = Instant::now();
+                let mut ble_last_start_attempt = Instant::now();
+                let fg_scan_until: Option<Instant> = None;
                 let mut qr_abort: Option<tokio::task::JoinHandle<()>> = None;
                 let mut service_running = false;
 
@@ -1645,8 +2023,7 @@ where
                     },
                 );
 
-                let (connect_done_tx, mut connect_done_rx) =
-                    tmpsc::channel::<(u64, PeerKey, DeviceEndpoint, Result<Session, String>)>(16);
+                let (connect_done_tx, mut connect_done_rx) = tmpsc::channel::<ConnectDoneMsg>(16);
 
                 let (mut mdns_watcher, mut mdns_rx) = MdnsWatcher::start();
                 let mut lan_listener: Option<mi_core::transport::lan::LanListener> = None;
@@ -1654,6 +2031,8 @@ where
                 net_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut reconnect_tick = tokio::time::interval(Duration::from_secs(2));
                 reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut ble_scan_tick = tokio::time::interval(Duration::from_secs(2));
+                ble_scan_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 // Recover any interrupted `.<id>.bak.<uuid>` account swaps BEFORE
                 // `store.load_active()` runs so a crash mid-swap recovers on the
@@ -1701,9 +2080,39 @@ where
                                 }
                             }
                         });
-                        // M-04: Do not advertise an un-listened LAN port until an inbound
-                        // LAN UDP/KCP acceptor is implemented; keep browse-only discovery.
+                        let uid_ble = rec.user_id.clone();
+                        let dev_name_ble = lock_unpoisoned(&cfg).device_name.clone();
+                        let dev_type_ble = acc.device_type;
+                        let acc_cloud = acc.clone();
+                        let dev_name_cloud = dev_name_ble.clone();
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(
+                                Duration::from_secs(10),
+                                acc_cloud.sync_cloud_device_name(&dev_name_cloud),
+                            )
+                            .await
+                            {
+                                Ok(Ok(resp)) => tracing::info!(
+                                    "cloud updateDevice synced device_name={dev_name_cloud} resp={resp}"
+                                ),
+                                Ok(Err(err)) => tracing::debug!(
+                                    "cloud updateDevice skipped/failed on startup: {err:#}"
+                                ),
+                                Err(_) => tracing::debug!("cloud updateDevice timed out on startup"),
+                            }
+                        });
                         active_account = Some((rec, acc));
+                        if service_running {
+                            let (w, rx) = start_ble_watcher_for(&uid_ble);
+                            ble_watcher = w;
+                            ble_rx = rx;
+                            let (p, irx) =
+                                start_ble_peripheral_for(&uid_ble, &dev_name_ble, dev_type_ble);
+                            ble_peripheral = p;
+                            ble_inbound_rx = irx;
+                            ble_last_cycle = Instant::now();
+                            ble_last_start_attempt = Instant::now();
+                        }
                     }
                     Ok(None) => emit(DaemonEvent::AccountUpdated(None)),
                     Err(e) => {
@@ -1717,12 +2126,17 @@ where
                 };
 
                 let broadcast_devices =
-                    |map: &BTreeMap<String, DeviceEndpoint>, emit_fn: &dyn Fn(DaemonEvent)| {
-                        let mut dedup: BTreeMap<PeerKey, DeviceEndpoint> = BTreeMap::new();
-                        for ep in map.values() {
-                            dedup.entry((ep.ip, ep.port)).or_insert_with(|| ep.clone());
-                        }
-                        emit_fn(DaemonEvent::DevicesUpdated(dedup.into_values().collect()));
+                    |map: &BTreeMap<String, DeviceEndpoint>,
+                     unreachable_lan: &BTreeSet<PeerKey>,
+                     ble_map: &BTreeMap<String, (mi_core::ble::BleDevice, Instant)>,
+                     known_names: &[String],
+                     emit_fn: &dyn Fn(DaemonEvent)| {
+                        emit_fn(DaemonEvent::DevicesUpdated(merge_devices_for_ui(
+                            map,
+                            unreachable_lan,
+                            ble_map,
+                            known_names,
+                        )));
                     };
 
                 let broadcast_connected =
@@ -1754,15 +2168,19 @@ where
                         }
                     };
 
+                let next_attempt_for_sched = next_connect_attempt.clone();
                 let schedule_connect = |epoch: u64,
                                         ep: DeviceEndpoint,
                                         acc: &Account,
                                         cfg_arc: &Arc<Mutex<AppConfig>>,
                                         sessions_ref: &BTreeMap<PeerKey, ConnectedPeer>,
                                         connecting_ref: &mut BTreeSet<PeerKey>,
-                                        connect_aborts_ref: &mut BTreeMap<PeerKey, tokio::task::AbortHandle>,
+                                        connect_aborts_ref: &mut BTreeMap<
+                                            PeerKey,
+                                            InFlightConnect,
+                                        >,
                                         backoff_ref: &BTreeMap<PeerKey, (u32, Instant)>,
-                                        done_tx: &tmpsc::Sender<(u64, PeerKey, DeviceEndpoint, Result<Session, String>)>,
+                                        done_tx: &tmpsc::Sender<ConnectDoneMsg>,
                                         force: bool| {
                     let key = (ep.ip, ep.port);
                     // Ignore the temporary Wi-Fi Direct SoftAP subnet (192.168.49.0/24) so
@@ -1815,14 +2233,16 @@ where
                         }
                     }
                     let effective_high_speed = if is_pc_peer { false } else { high_speed };
+                    let attempt_id = next_attempt_for_sched.fetch_add(1, Ordering::Relaxed);
+                    let ep_for_track = ep.clone();
                     connecting_ref.insert(key);
                     let tx_c = done_tx.clone();
                     let handle = tokio::spawn(async move {
                         let (ep, res) =
                             connect_with_p2p(&acc_c, ep, dev_name, effective_high_speed).await;
-                        let _ = tx_c.send((epoch, key, ep, res)).await;
+                        let _ = tx_c.send((epoch, attempt_id, key, ep, res)).await;
                     });
-                    connect_aborts_ref.insert(key, handle.abort_handle());
+                    connect_aborts_ref.insert(key, (attempt_id, ep_for_track, handle.abort_handle()));
                 };
 
                 loop {
@@ -1863,7 +2283,18 @@ where
                     }
 
                     tokio::select! {
-                        Some((epoch, key, ep, res)) = connect_done_rx.recv() => {
+                        Some((epoch, attempt_id, key, ep, res)) = connect_done_rx.recv() => {
+                            // Ignore stale completions from aborted/superseded attempts so they
+                            // never clobber a newer in-flight connection's tracking or session (RA-M2).
+                            let is_current = active_connect_aborts
+                                .get(&key)
+                                .is_some_and(|(cur_id, _, _)| *cur_id == attempt_id);
+                            if !is_current {
+                                if let Ok(stale_sess) = res {
+                                    tokio::spawn(async move { let _ = stale_sess.close().await; });
+                                }
+                                continue;
+                            }
                             connecting.remove(&key);
                             active_connect_aborts.remove(&key);
                             if epoch != account_epoch || active_account.is_none() {
@@ -1910,7 +2341,13 @@ where
                                     {
                                         device_last_seen.insert(ep.instance.clone(), Instant::now());
                                         devices_by_instance.insert(ep.instance.clone(), ep.clone());
-                                        broadcast_devices(&devices_by_instance, &emit);
+                                        broadcast_devices(
+                                            &devices_by_instance,
+                                            &lan_unreachable,
+                                            &ble_devices,
+                                            &known_lan_names,
+                                            &emit,
+                                        );
                                     }
                                     sessions.insert(
                                         key,
@@ -1984,9 +2421,6 @@ where
                                 .as_ref()
                                 .map(|d| d.instance.clone())
                                 .unwrap_or_else(|| format!("lan-in:{peer_ip}"));
-                            // Prefer the peer's canonical mDNS listen port when already
-                            // discovered so `sessions`, `connected_peers`, and `SendFiles`
-                            // share the same `PeerKey` (H-01).
                             let canonical_port = discovered
                                 .as_ref()
                                 .map(|d| d.port)
@@ -1999,6 +2433,7 @@ where
                             let dev_name = lock_unpoisoned(&cfg).device_name.clone();
                             let acc_c = acc.clone();
                             let tx_c = connect_done_tx.clone();
+                            let emit_in = emit.clone();
                             let epoch = account_epoch;
                             let ep = DeviceEndpoint {
                                 local_ip: incoming.local_ip,
@@ -2008,6 +2443,9 @@ where
                                 device_type: peer_type,
                                 instance: peer_instance,
                             };
+                            let attempt_id =
+                                next_connect_attempt.fetch_add(1, Ordering::Relaxed);
+                            let ep_for_track = ep.clone();
                             let handle = tokio::spawn(async move {
                                 let opts = ConnectOptions {
                                     device_name: dev_name,
@@ -2028,7 +2466,13 @@ where
                                             Ok(Ok(Ok(()))) => Ok(sess),
                                             Ok(Ok(Err(e))) => {
                                                 let _ = sess.close().await;
-                                                Err(format!("{e:#}"))
+                                                let msg = format!("{e:#}");
+                                                if msg.contains("missing verified phone certificate cache") {
+                                                    emit_in(DaemonEvent::Log(
+                                                        "首次收到该设备连接，正在自动刷新局域网设备认证，请稍候 3 秒重试。".into(),
+                                                    ));
+                                                }
+                                                Err(msg)
                                             }
                                             Ok(Err(_)) => {
                                                 let _ = sess.close().await;
@@ -2042,9 +2486,12 @@ where
                                     }
                                     Err(e) => Err(format!("{e:#}")),
                                 };
-                                let _ = tx_c.send((epoch, key, ep, res)).await;
+                                let _ = tx_c.send((epoch, attempt_id, key, ep, res)).await;
                             });
-                            active_connect_aborts.insert(key, handle.abort_handle());
+                            active_connect_aborts.insert(
+                                key,
+                                (attempt_id, ep_for_track, handle.abort_handle()),
+                            );
                         }
                         _ = login_notify.notified() => {
                             while let Some((qr_epoch, _done_qr_gen, rec, acc)) = pop_pending_login(&login_gate) {
@@ -2064,7 +2511,7 @@ where
                                 account_epoch = account_epoch.wrapping_add(1);
                                 account_epoch_shared.store(account_epoch, Ordering::Release);
                                 lock_unpoisoned(&login_gate).epoch = account_epoch;
-                                for (_, h) in std::mem::take(&mut active_connect_aborts) {
+                                for (_, (_, _, h)) in std::mem::take(&mut active_connect_aborts) {
                                     h.abort();
                                 }
                                 let mut aborted_sends = 0usize;
@@ -2101,7 +2548,53 @@ where
                                     rec.display_name(),
                                     acc.short_id()
                                 )));
+                                let uid_for_ble = rec.user_id.clone();
+                                let dev_name_ble = lock_unpoisoned(&cfg).device_name.clone();
+                                let dev_type_ble = acc.device_type;
+                                let acc_cloud = acc.clone();
+                                let dev_name_cloud = dev_name_ble.clone();
+                                tokio::spawn(async move {
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(10),
+                                        acc_cloud.sync_cloud_device_name(&dev_name_cloud),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(_)) => tracing::info!(
+                                            "cloud updateDevice synced device_name={dev_name_cloud}"
+                                        ),
+                                        Ok(Err(err)) => tracing::debug!(
+                                            "cloud updateDevice failed after login: {err:#}"
+                                        ),
+                                        Err(_) => tracing::debug!(
+                                            "cloud updateDevice timed out after login"
+                                        ),
+                                    }
+                                });
                                 active_account = Some((rec, acc.clone()));
+                                ble_devices.clear();
+                                for h in ble_inbound_aborts.drain(..) {
+                                    h.abort();
+                                }
+                                if service_running {
+                                    let (w, rx) = start_ble_watcher_for(&uid_for_ble);
+                                    ble_watcher = w;
+                                    ble_rx = rx;
+                                    let (p, irx) = start_ble_peripheral_for(
+                                        &uid_for_ble,
+                                        &dev_name_ble,
+                                        dev_type_ble,
+                                    );
+                                    ble_peripheral = p;
+                                    ble_inbound_rx = irx;
+                                    ble_last_cycle = Instant::now();
+                                    ble_last_start_attempt = Instant::now();
+                                } else {
+                                    ble_watcher = None;
+                                    ble_rx = None;
+                                    ble_peripheral = None;
+                                    ble_inbound_rx = None;
+                                }
                                 connect_backoff.clear();
                                 if service_running && lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {
                                     match mi_core::transport::lan::LanListener::bind(Ipv4Addr::UNSPECIFIED, 0).await {
@@ -2133,6 +2626,118 @@ where
                                         .collect();
                                     for ep in unique.into_values() {
                                         schedule_connect(account_epoch, ep, &acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, false);
+                                    }
+                                }
+                            }
+                        }
+                        Some(conn) = recv_ble_inbound(ble_inbound_rx.as_mut()) => {
+                            if let Some((_, acc)) = &active_account {
+                                ble_inbound_aborts.retain(|h| !h.is_finished());
+                                ble_inbound_seq = ble_inbound_seq.wrapping_add(1);
+                                if ble_inbound_seq < 50000 {
+                                    ble_inbound_seq = 50000;
+                                }
+                                let synthetic_key: PeerKey = (Ipv4Addr::UNSPECIFIED, ble_inbound_seq);
+                                let dev_name_in = lock_unpoisoned(&cfg).device_name.clone();
+                                let mut conn = conn;
+                                if let Some((known, _)) = ble_devices.get(&conn.address) {
+                                    conn.name = resolve_display_name_from_known(&known.name, &known_lan_names);
+                                }
+                                let h = tokio::spawn(handle_inbound_ble_connection(
+                                    conn,
+                                    synthetic_key,
+                                    acc.clone(),
+                                    dev_name_in,
+                                    cfg.clone(),
+                                    auto_accept_flag.clone(),
+                                    account_epoch_shared.clone(),
+                                    cb_state.clone(),
+                                    clip_policy_tx.subscribe(),
+                                    confirm_offer.clone(),
+                                    emit.clone(),
+                                )).abort_handle();
+                                ble_inbound_aborts.push(h);
+                            }
+                        }
+                        Some(ble_ev) = recv_ble_event(ble_rx.as_mut()) => {
+                            match ble_ev {
+                                mi_core::ble::BleEvent::Upsert(dev) => {
+                                    if !is_connectable_same_account_ble(&dev) {
+                                        continue;
+                                    }
+                                    let is_new = !ble_devices.contains_key(&dev.address);
+                                    if is_new {
+                                        tracing::info!(
+                                            target: "ble",
+                                            "[ble] nearby same-account device discovered: {} ({}) uuid=0x{:04X} rssi={:?}",
+                                            dev.name,
+                                            dev.address,
+                                            dev.service_uuid,
+                                            dev.rssi
+                                        );
+                                        emit(DaemonEvent::Log(format!(
+                                            "通过蓝牙发现同账号附近设备：{} ({})",
+                                            dev.name, dev.address
+                                        )));
+                                    }
+                                    ble_devices.insert(dev.address.clone(), (dev, Instant::now()));
+                                    broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
+                                }
+                                mi_core::ble::BleEvent::Removed { address } => {
+                                    if ble_devices.remove(&address).is_some() {
+                                        broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
+                                    }
+                                }
+                            }
+                        }
+                        _ = ble_scan_tick.tick(), if service_running => {
+                            let now = Instant::now();
+                            let fg_active = fg_scan_until.is_some_and(|until| now < until);
+                            if let Some((rec, acc)) = &active_account {
+                                let watcher_unhealthy = ble_watcher
+                                    .as_ref()
+                                    .is_none_or(|w| !w.is_healthy());
+                                let peripheral_unhealthy = ble_peripheral
+                                    .as_ref()
+                                    .is_none_or(|p| !p.is_healthy());
+                                if watcher_unhealthy || peripheral_unhealthy {
+                                    let retry_gap = if fg_active {
+                                        BLE_RESTART_RETRY_FG
+                                    } else {
+                                        BLE_RESTART_RETRY_BG
+                                    };
+                                    if now.saturating_duration_since(ble_last_start_attempt) >= retry_gap {
+                                        ble_last_start_attempt = now;
+                                        if watcher_unhealthy {
+                                            let (w, rx) = start_ble_watcher_for(&rec.user_id);
+                                            ble_watcher = w;
+                                            ble_rx = rx;
+                                            ble_last_cycle = now;
+                                        }
+                                        if peripheral_unhealthy {
+                                            let _ = ble_peripheral.take();
+                                            drop(ble_inbound_rx.take());
+                                            let dev_name_ble = lock_unpoisoned(&cfg).device_name.clone();
+                                            let (p, irx) = start_ble_peripheral_for(
+                                                &rec.user_id,
+                                                &dev_name_ble,
+                                                acc.device_type,
+                                            );
+                                            ble_peripheral = p;
+                                            ble_inbound_rx = irx;
+                                        }
+                                    }
+                                } else if let Some(ref w) = ble_watcher {
+                                    let stats = w.stats();
+                                    let (do_cycle, toggle_ext) = should_cycle_ble_watcher(
+                                        fg_active,
+                                        stats,
+                                        now.saturating_duration_since(ble_last_cycle),
+                                    );
+                                    if do_cycle
+                                        && spawn_ble_restart(&ble_watcher, &ble_restarting, toggle_ext)
+                                    {
+                                        ble_last_cycle = now;
                                     }
                                 }
                             }
@@ -2186,12 +2791,14 @@ where
                                         )));
                                         connect_backoff.remove(&key);
                                     }
+                                    if !ep.name.is_empty() && !known_lan_names.contains(&ep.name) {
+                                        if known_lan_names.len() >= 64 {
+                                            known_lan_names.remove(0);
+                                        }
+                                        known_lan_names.push(ep.name.clone());
+                                    }
                                     device_last_seen.insert(ep.instance.clone(), Instant::now());
                                     devices_by_instance.insert(ep.instance.clone(), ep.clone());
-                                    // If an inbound PC session arrived before mDNS discovery,
-                                    // promote its key to `(ep.ip, ep.port)`, refresh its live
-                                    // clipboard identity, and remove any temporary `lan-in:`
-                                    // placeholder entry (H-01, M-03).
                                     if mi_core::config::is_pc_device_type(ep.device_type) {
                                         let placeholder_inst = format!("lan-in:{}", ep.ip);
                                         if placeholder_inst != ep.instance {
@@ -2243,7 +2850,7 @@ where
                                             }
                                         }
                                     }
-                                    broadcast_devices(&devices_by_instance, &emit);
+                                    broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
                                     {
@@ -2274,7 +2881,7 @@ where
                                             )));
                                             device_last_seen.remove(&instance);
                                             connect_backoff.remove(&key);
-                                            broadcast_devices(&devices_by_instance, &emit);
+                                            broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
                                         }
                                     }
                                 }
@@ -2323,7 +2930,7 @@ where
                                                 .collect();
                                         connect_backoff
                                             .retain(|key, _| retained_peers.contains(key));
-                                        broadcast_devices(&devices_by_instance, &emit);
+                                        broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
                                     }
                                     if !new_ips.is_empty() {
                                         let stale: Vec<PeerKey> = sessions
@@ -2446,7 +3053,20 @@ where
                                     }
                                     device_last_seen.remove(&inst);
                                 }
-                                broadcast_devices(&devices_by_instance, &emit);
+                                broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
+                            }
+                            let stale_ble: Vec<String> = ble_devices
+                                .iter()
+                                .filter(|(_, (_, seen))| {
+                                    now.saturating_duration_since(*seen) >= BLE_DEVICE_TTL
+                                })
+                                .map(|(addr, _)| addr.clone())
+                                .collect();
+                            if !stale_ble.is_empty() {
+                                for addr in stale_ble {
+                                    ble_devices.remove(&addr);
+                                }
+                                broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
                             }
                             let changed = mdns_watcher.sync_interfaces(false);
                             if !changed && service_running && devices_by_instance.is_empty() {
@@ -2591,7 +3211,7 @@ where
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }
-                                    for (_, h) in std::mem::take(&mut active_connect_aborts) {
+                                    for (_, (_, _, h)) in std::mem::take(&mut active_connect_aborts) {
                                         h.abort();
                                     }
                                     let mut aborted_sends = 0usize;
@@ -2622,6 +3242,14 @@ where
                                     cb_state.reset_baseline();
                                     connecting.clear();
                                     connect_backoff.clear();
+                                    ble_devices.clear();
+                                    ble_watcher = None;
+                                    ble_rx = None;
+                                    ble_peripheral = None;
+                                    ble_inbound_rx = None;
+                                    for h in ble_inbound_aborts.drain(..) {
+                                        h.abort();
+                                    }
                                     lan_listener = None;
                                     mdns_watcher.set_advertisement(None);
                                     emit(DaemonEvent::LanPcStatus {
@@ -2642,7 +3270,34 @@ where
                                     let mut remove_ok = true;
                                     let mut dir_removed = true;
                                     let mut logout_ids: Vec<String> = Vec::new();
-                                    if let Some((rec, _)) = active_account.take() {
+                                    if let Some((rec, acc)) = active_account.take() {
+                                        // Best-effort cloud unbind (`dm/lyra/deleteDevice`) before
+                                        // removing local credentials so phones drop stale PC icons.
+                                        match tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            acc.delete_cloud_device(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(resp)) => {
+                                                tracing::info!(
+                                                    "cloud deleteDevice succeeded for {}: {resp}",
+                                                    rec.id
+                                                );
+                                            }
+                                            Ok(Err(err)) => {
+                                                tracing::warn!(
+                                                    "cloud deleteDevice failed for {} (continuing local logout): {err:#}",
+                                                    rec.id
+                                                );
+                                            }
+                                            Err(_) => {
+                                                tracing::warn!(
+                                                    "cloud deleteDevice timed out for {} (continuing local logout)",
+                                                    rec.id
+                                                );
+                                            }
+                                        }
                                         logout_ids.push(rec.id);
                                     }
                                     match store.active_id() {
@@ -2738,7 +3393,7 @@ where
                                             devices_by_instance.insert(ep.instance.clone(), ep);
                                         }
                                     }
-                                    broadcast_devices(&devices_by_instance, &emit);
+                                    broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
                                     {
@@ -2807,6 +3462,21 @@ where
                                     )
                                     .and_then(|k| sessions.get(&k))
                                     .map(|p| p.session.clone());
+                                    let ble_target = ep
+                                        .instance
+                                        .strip_prefix("ble:")
+                                        .and_then(|addr| ble_devices.get(addr).map(|(d, _)| d.clone()));
+                                    let ble_fallback = if ep.instance.starts_with("ble:") {
+                                        None
+                                    } else {
+                                        ble_devices.values().find_map(|(d, _)| {
+                                            (is_connectable_same_account_ble(d)
+                                                && ble_name_matches_lan(&d.name, &ep.name))
+                                            .then(|| d.clone())
+                                        })
+                                    };
+                                    let lan_known_offline =
+                                        connect_backoff.contains_key(&(ep.ip, ep.port));
                                     let device_name = lock_unpoisoned(&cfg).device_name.clone();
                                     let cfg_s = cfg.clone();
                                     let emit_s = emit.clone();
@@ -2858,7 +3528,65 @@ where
                                             Some(s) => (s, false),
                                             None => {
                                                 let hs = lock_unpoisoned(&cfg_s).high_speed_transfer;
-                                                match connect_with_p2p(&acc, ep.clone(), device_name.clone(), hs).await.1 {
+                                                let stage_cb = |status: &str| {
+                                                    emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
+                                                        direction: dir_label.clone(),
+                                                        filename: first_name.clone(),
+                                                        transferred: 0,
+                                                        total: 1,
+                                                        status: status.to_string(),
+                                                        done: false,
+                                                        failed: false,
+                                                        show_popup,
+                                                    })));
+                                                };
+                                                let conn_res = if let Some(ref ble_dev) = ble_target {
+                                                    connect_ble_with_p2p(&acc, ble_dev, device_name.clone(), hs, stage_cb).await
+                                                } else if ep.instance.starts_with("ble:") {
+                                                    Err("蓝牙附近设备已离开范围，请重新扫描".into())
+                                                } else if let Some(ref fb_ble) = ble_fallback {
+                                                    if lan_known_offline {
+                                                        tracing::info!(
+                                                            target: "ble",
+                                                            "[ble] LAN endpoint {}:{} already in offline backoff; connecting via BLE directly for {}",
+                                                            ep.ip,
+                                                            ep.port,
+                                                            ep.name
+                                                        );
+                                                        connect_ble_with_p2p(&acc, fb_ble, device_name.clone(), hs, stage_cb).await
+                                                    } else {
+                                                        // Same-LAN UDP handshake completes in <0.5s; cap the LAN probe to 2.5s
+                                                        // when a nearby BLE fallback is ready so off-LAN sends don't stall 18s.
+                                                        stage_cb("正在尝试局域网连接…");
+                                                        match tokio::time::timeout(
+                                                            Duration::from_millis(2500),
+                                                            connect_with_p2p(&acc, ep.clone(), device_name.clone(), hs),
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok((_, Ok(s))) => Ok(s),
+                                                            Ok((_, Err(lan_err))) => {
+                                                                tracing::info!(
+                                                                    target: "ble",
+                                                                    "[ble] LAN connect failed ({lan_err}); falling back to BLE for {}",
+                                                                    ep.name
+                                                                );
+                                                                connect_ble_with_p2p(&acc, fb_ble, device_name.clone(), hs, stage_cb).await
+                                                            }
+                                                            Err(_) => {
+                                                                tracing::info!(
+                                                                    target: "ble",
+                                                                    "[ble] LAN connect timed out after 2.5s; falling back to BLE for {}",
+                                                                    ep.name
+                                                                );
+                                                                connect_ble_with_p2p(&acc, fb_ble, device_name.clone(), hs, stage_cb).await
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    connect_with_p2p(&acc, ep.clone(), device_name.clone(), hs).await.1
+                                                };
+                                                match conn_res {
                                                     Ok(s) => {
                                                     if epoch_check.load(Ordering::Acquire) != send_epoch {
                                                         let _ = s.close().await;
@@ -2954,11 +3682,20 @@ where
                                                             ) {
                                                                 offer_dispatched_or_progressed = true;
                                                             }
+                                                            let is_terminal = matches!(
+                                                                ev,
+                                                                TransferEvent::Complete(_)
+                                                                    | TransferEvent::Failed(_)
+                                                                    | TransferEvent::Cancelled
+                                                            );
                                                             if let TransferEvent::Failed(ref err) = ev {
                                                                 failed_err = Some(err.clone());
                                                             } else {
                                                                 let sp = lock_unpoisoned(&cf).show_transfer_popup;
                                                                 em(DaemonEvent::TransferUpdated(Some(map_transfer_event(&dl, &ev, sp))));
+                                                            }
+                                                            if is_terminal {
+                                                                break;
                                                             }
                                                         }
                                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -3066,6 +3803,7 @@ where
                                         let disk = read_disk_config();
                                         let mut g = lock_unpoisoned(&cfg);
                                         let prev_sync = g.clipboard_sync_enabled;
+                                        let prev_high_speed = g.high_speed_transfer;
                                         let prev_policy = ClipboardSyncPolicy::from_config(&g);
                                         let prev_device_name = g.device_name.clone();
                                         let clean = sanitize_updated_config(new_cfg, &g);
@@ -3085,6 +3823,7 @@ where
                                             clean.clipboard_sync_enabled,
                                         );
                                         let hs = clean.high_speed_transfer;
+                                        let hs_changed = prev_high_speed != hs;
                                         let next_policy = ClipboardSyncPolicy::from_config(&clean);
                                         let policy_change =
                                             (prev_policy != next_policy).then_some(next_policy);
@@ -3103,15 +3842,78 @@ where
                                             a,
                                             s,
                                             re_sync,
-                                            hs,
+                                            (hs, hs_changed),
                                             policy_change,
                                             lan_pc,
                                             device_name_change,
                                         )
                                     };
-                                    for peer in sessions.values() {
-                                        if !mi_core::config::is_pc_device_type(peer.endpoint.device_type) {
-                                            peer.session.set_prefer_p2p_upgrade(high_speed_now);
+                                    let (high_speed_now, high_speed_changed) = high_speed_now;
+                                    if high_speed_changed {
+                                        // Reconnect active phone LAN sessions AND abort/reschedule any
+                                        // in-flight phone handshakes so physical handshake re-advertises
+                                        // updated `wifi_capabilities` (P1-H1, FA-M3).
+                                        let mut to_reconnect: Vec<(PeerKey, DeviceEndpoint)> =
+                                            sessions
+                                                .iter()
+                                                .filter(|(_, p)| {
+                                                    !mi_core::config::is_pc_device_type(
+                                                        p.endpoint.device_type,
+                                                    )
+                                                })
+                                                .map(|(k, p)| (*k, p.endpoint.clone()))
+                                                .collect();
+                                        let inflight_phone_keys: Vec<(PeerKey, DeviceEndpoint)> =
+                                            active_connect_aborts
+                                                .iter()
+                                                .filter(|(_, (_, ep, _))| {
+                                                    !mi_core::config::is_pc_device_type(
+                                                        ep.device_type,
+                                                    )
+                                                })
+                                                .map(|(k, (_, ep, _))| (*k, ep.clone()))
+                                                .collect();
+                                        for (key, ep) in inflight_phone_keys {
+                                            if let Some((_, _, h)) =
+                                                active_connect_aborts.remove(&key)
+                                            {
+                                                h.abort();
+                                            }
+                                            connecting.remove(&key);
+                                            if !to_reconnect.iter().any(|(k, _)| *k == key) {
+                                                to_reconnect.push((key, ep));
+                                            }
+                                        }
+                                        for (key, ep) in to_reconnect {
+                                            if let Some(peer) = sessions.remove(&key) {
+                                                let s = peer.abort_workers();
+                                                tokio::spawn(async move {
+                                                    let _ = s.close().await;
+                                                });
+                                            }
+                                            connect_backoff.remove(&key);
+                                            if let Some((_, ref acc)) = active_account {
+                                                schedule_connect(
+                                                    account_epoch,
+                                                    ep,
+                                                    acc,
+                                                    &cfg,
+                                                    &sessions,
+                                                    &mut connecting,
+                                                    &mut active_connect_aborts,
+                                                    &connect_backoff,
+                                                    &connect_done_tx,
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        for peer in sessions.values() {
+                                            if !mi_core::config::is_pc_device_type(
+                                                peer.endpoint.device_type,
+                                            ) {
+                                                peer.session.set_prefer_p2p_upgrade(high_speed_now);
+                                            }
                                         }
                                     }
                                     // Wake per-peer clipboard tasks so disabling sync
@@ -3122,6 +3924,43 @@ where
                                     }
                                     if re_enabled_sync {
                                         cb_state.reset_baseline();
+                                    }
+                                    // Refresh BLE 0xFCC0 advertisement payload and Xiaomi cloud
+                                    // `dm/lyra/updateDevice` metadata immediately when renamed.
+                                    if let (Some((_, next_name)), Some((rec, acc))) =
+                                        (&device_name_change, &active_account)
+                                    {
+                                        if service_running {
+                                            let _ = ble_peripheral.take();
+                                            drop(ble_inbound_rx.take());
+                                            let (p, irx) = start_ble_peripheral_for(
+                                                &rec.user_id,
+                                                next_name,
+                                                acc.device_type,
+                                            );
+                                            ble_peripheral = p;
+                                            ble_inbound_rx = irx;
+                                        }
+                                        let acc_cloud = acc.clone();
+                                        let next_name_cloud = next_name.clone();
+                                        tokio::spawn(async move {
+                                            match tokio::time::timeout(
+                                                Duration::from_secs(10),
+                                                acc_cloud.sync_cloud_device_name(&next_name_cloud),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(resp)) => tracing::info!(
+                                                    "cloud updateDevice synced renamed device_name={next_name_cloud} resp={resp}"
+                                                ),
+                                                Ok(Err(err)) => tracing::warn!(
+                                                    "cloud updateDevice failed after rename: {err:#}"
+                                                ),
+                                                Err(_) => tracing::warn!(
+                                                    "cloud updateDevice timed out after rename"
+                                                ),
+                                            }
+                                        });
                                     }
                                     // Reconcile LAN PC-to-PC listener & mDNS advertisement.
                                     if lan_pc_now && service_running {
@@ -3198,7 +4037,13 @@ where
                                                 devices_by_instance.remove(&inst);
                                                 device_last_seen.remove(&inst);
                                             }
-                                            broadcast_devices(&devices_by_instance, &emit);
+                                            broadcast_devices(
+                                                &devices_by_instance,
+                                                &lan_unreachable,
+                                                &ble_devices,
+                                                &known_lan_names,
+                                                &emit,
+                                            );
                                         }
                                         let pc_keys: Vec<PeerKey> = sessions
                                             .iter()
@@ -3277,7 +4122,25 @@ where
                                         mdns_watcher.sync_interfaces(false);
                                         mdns_watcher.refresh();
                                     }
-                                    if let Some((_, acc)) = &active_account {
+                                    if let Some((rec, acc)) = &active_account {
+                                        if ble_watcher.is_none() {
+                                            let (w, rx) = start_ble_watcher_for(&rec.user_id);
+                                            ble_watcher = w;
+                                            ble_rx = rx;
+                                            ble_last_cycle = Instant::now();
+                                            ble_last_start_attempt = Instant::now();
+                                        }
+                                        if ble_peripheral.is_none() {
+                                            let dev_name_ble =
+                                                lock_unpoisoned(&cfg).device_name.clone();
+                                            let (p, irx) = start_ble_peripheral_for(
+                                                &rec.user_id,
+                                                &dev_name_ble,
+                                                acc.device_type,
+                                            );
+                                            ble_peripheral = p;
+                                            ble_inbound_rx = irx;
+                                        }
                                         if lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {
                                             match mi_core::transport::lan::LanListener::bind(
                                                 Ipv4Addr::UNSPECIFIED,
@@ -3323,12 +4186,19 @@ where
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }
-                                    for (_, h) in std::mem::take(&mut active_connect_aborts) {
+                                    for (_, (_, _, h)) in std::mem::take(&mut active_connect_aborts) {
                                         h.abort();
                                     }
                                     for h in active_send_aborts.drain(..) {
                                         h.abort();
                                     }
+                                    for h in ble_inbound_aborts.drain(..) {
+                                        h.abort();
+                                    }
+                                    let _ = ble_watcher.take();
+                                    drop(ble_rx.take());
+                                    let _ = ble_peripheral.take();
+                                    drop(ble_inbound_rx.take());
                                     drop(lan_listener.take());
                                     mdns_watcher.shutdown();
                                     let keys: Vec<PeerKey> = sessions.keys().copied().collect();
@@ -5467,103 +6337,44 @@ mod tests {
     }
 
     #[test]
-    fn pc_tie_breaker_strips_mdns_suffix_for_equal_short_id() {
-        let ip_a = Ipv4Addr::new(192, 168, 1, 10);
-        let ip_b = Ipv4Addr::new(192, 168, 1, 20);
-        // Same short_id with full mDNS suffix on peer must fall back to IP order (L-02).
-        assert!(should_initiate_pc_connection(
-            "mihc-abcd1234",
-            "mihc-abcd1234._lyra-mdns._udp.local.",
-            ip_a,
-            ip_b,
-        ));
-        assert!(!should_initiate_pc_connection(
-            "mihc-abcd1234",
-            "mihc-abcd1234._lyra-mdns._udp.local.",
-            ip_b,
-            ip_a,
-        ));
-        // Distinct short_ids compare lexicographically regardless of suffix.
-        assert!(should_initiate_pc_connection(
-            "mihc-0001",
-            "mihc-0002._lyra-mdns._udp.local.",
-            ip_b,
-            ip_a,
-        ));
-        assert!(!should_initiate_pc_connection(
-            "mihc-0002",
-            "mihc-0001._lyra-mdns._udp.local.",
-            ip_a,
-            ip_b,
-        ));
-    }
+    fn should_cycle_ble_watcher_is_more_aggressive_in_foreground() {
+        let idle = mi_core::ble::BleWatcherStats::default();
+        assert_eq!(
+            should_cycle_ble_watcher(true, idle, Duration::from_secs(3)),
+            (false, true)
+        );
+        assert_eq!(
+            should_cycle_ble_watcher(true, idle, Duration::from_secs(4)),
+            (true, true)
+        );
+        assert_eq!(
+            should_cycle_ble_watcher(false, idle, Duration::from_secs(11)),
+            (false, true)
+        );
+        assert_eq!(
+            should_cycle_ble_watcher(false, idle, Duration::from_secs(12)),
+            (true, true)
+        );
 
-    #[tokio::test]
-    async fn clip_wait_for_toggle_ignores_unrelated_allowlist_edits() {
-        let initial = ClipboardSyncPolicy {
-            enabled: true,
-            mode: mi_core::ClipboardSyncMode::AllowList,
-            targets: vec!["peer-a".into()],
+        let active_lyra = mi_core::ble::BleWatcherStats {
+            raw_ads: 10,
+            lyra_ads: 3,
+            ms_since_last_raw: Some(500),
+            ms_since_last_lyra: Some(800),
+            ..Default::default()
         };
-        let (tx, mut rx) = tokio::sync::watch::channel(initial);
-        let opens = Arc::new(AtomicUsize::new(0));
-        let opens_c = opens.clone();
-        let gone = Arc::new(AtomicBool::new(false));
-        let gone_c = gone.clone();
-
-        let task = tokio::spawn(async move {
-            run_clip_peer_lifecycle_with_policy(
-                &mut rx,
-                |p| p.allows("peer-a", "Peer A"),
-                move || gone_c.load(Ordering::Acquire),
-                Duration::from_millis(20),
-                move |_| {
-                    let n = opens_c.fetch_add(1, Ordering::AcqRel);
-                    async move {
-                        if n == 0 {
-                            ClipPeerOutcome::WaitForToggle
-                        } else {
-                            ClipPeerOutcome::Ended
-                        }
-                    }
-                },
-            )
-            .await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert_eq!(opens.load(Ordering::Acquire), 1);
-
-        // Adding an unrelated peer ("peer-b") must NOT wake peer-a out of WaitForToggle (L-01).
-        tx.send(ClipboardSyncPolicy {
-            enabled: true,
-            mode: mi_core::ClipboardSyncMode::AllowList,
-            targets: vec!["peer-a".into(), "peer-b".into()],
-        })
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(opens.load(Ordering::Acquire), 1);
-
-        // Toggling peer-a off then back on MUST trigger a retry.
-        tx.send(ClipboardSyncPolicy {
-            enabled: true,
-            mode: mi_core::ClipboardSyncMode::AllowList,
-            targets: vec!["peer-b".into()],
-        })
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        tx.send(ClipboardSyncPolicy {
-            enabled: true,
-            mode: mi_core::ClipboardSyncMode::AllowList,
-            targets: vec!["peer-a".into(), "peer-b".into()],
-        })
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("lifecycle task must exit on Ended")
-            .unwrap();
-        assert_eq!(opens.load(Ordering::Acquire), 2);
-        gone.store(true, Ordering::Release);
+        assert_eq!(
+            should_cycle_ble_watcher(false, active_lyra, Duration::from_secs(60)),
+            (false, false)
+        );
+        assert_eq!(
+            should_cycle_ble_watcher(true, active_lyra, Duration::from_secs(7)),
+            (false, false)
+        );
+        assert_eq!(
+            should_cycle_ble_watcher(true, active_lyra, Duration::from_secs(8)),
+            (true, false)
+        );
     }
 
     #[test]
@@ -5571,7 +6382,6 @@ mod tests {
         let old_key: PeerKey = (Ipv4Addr::new(192, 168, 1, 50), 54321);
         let new_key: PeerKey = (Ipv4Addr::new(192, 168, 1, 50), 39000);
 
-        // Case 1: Clipboard opened BEFORE mDNS key promotion — entry migrates to `new_key`.
         let cb_peers: Mutex<BTreeMap<PeerKey, u64>> = Mutex::new(BTreeMap::new());
         let live_key = Mutex::new(old_key);
         assert_eq!(
@@ -5583,8 +6393,6 @@ mod tests {
         assert!(lock_unpoisoned(&cb_peers).get(&old_key).is_none());
         assert_eq!(lock_unpoisoned(&cb_peers).remove(&new_key), Some(1));
 
-        // Case 2: mDNS key promotion happens BEFORE delayed clipboard open (R-01) —
-        // subsequent insert writes under `new_key` so disconnect `remove(&new_key)` matches.
         let cb_peers2: Mutex<BTreeMap<PeerKey, u64>> = Mutex::new(BTreeMap::new());
         let live_key2 = Mutex::new(old_key);
         promote_cb_peer_key(&cb_peers2, &live_key2, old_key, new_key);

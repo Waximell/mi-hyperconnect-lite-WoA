@@ -955,11 +955,13 @@ async fn read_lane(
     let cipher = express::new_cipher(key)?;
     let mut header = [0u8; 10];
     let mut nonce_tag = [0u8; 28];
-    while timeout(REPLY_TIMEOUT, stream.read(&mut header[..1]))
-        .await
-        .context("timed out reading MiExpress TCP lane header")??
-        != 0
-    {
+    // Do NOT apply `REPLY_TIMEOUT` while waiting for the first byte of the next
+    // frame on an idle lane (DS-M3): in `StreamMode::Ordered` or when the sender
+    // uses only a subset of the 8 TCP lanes, idle lanes remain silent for >60s
+    // during large transfers while `receive_express_task` enforces global idle
+    // and low-rate stall timeouts across all lanes. Once the first byte arrives,
+    // keep `REPLY_TIMEOUT` on the rest of the frame to catch mid-frame stalls.
+    while stream.read(&mut header[..1]).await? != 0 {
         timeout(REPLY_TIMEOUT, stream.read_exact(&mut header[1..]))
             .await
             .context("timed out reading MiExpress TCP lane header")??;

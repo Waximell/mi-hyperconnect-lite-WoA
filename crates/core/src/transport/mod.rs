@@ -1,5 +1,6 @@
 //! Cross-platform LAN transport layer (mDNS-SD, TCP, KCP, P-256 ECDH Auth, TUN bypass).
 pub mod auth;
+pub mod ble;
 pub mod discovery;
 pub mod kcp;
 pub mod lan;

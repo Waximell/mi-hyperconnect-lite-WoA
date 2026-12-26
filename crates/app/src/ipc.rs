@@ -668,48 +668,56 @@ fn connect_client_at(
                 }
                 true
             };
-            // Primary FIFO writer loop: serves `IpcOutMsg::Cmd` and
-            // `IpcOutMsg::Flush` in strict order so flush barriers prove every
-            // preceding reliable command was written and flushed to the socket (H-05).
-            loop {
-                let mut did_work = false;
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    did_work = true;
-                    if !write_cmd(&mut s, &cmd) {
-                        let (lock, cvar) = &*writer_flushed_bg;
-                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                        cvar.notify_all();
-                        return;
-                    }
-                }
-                match out_rx.try_recv() {
-                    Ok(crate::daemon::IpcOutMsg::Cmd(cmd)) => {
-                        did_work = true;
-                        if !write_cmd(&mut s, &cmd) {
-                            let (lock, cvar) = &*writer_flushed_bg;
-                            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                            cvar.notify_all();
-                            return;
+            // Event-driven blocking writer loop (0 Hz idle wakeups, V250-L01):
+            // serves both `out_rx` (FIFO reliable commands + flush barriers, H-05)
+            // and `cmd_rx` without polling.
+            let mut out_open = true;
+            let mut cmd_open = true;
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() {
+                rt.block_on(async {
+                    while out_open || cmd_open {
+                        tokio::select! {
+                            biased;
+                            msg = out_rx.recv(), if out_open => match msg {
+                                Some(crate::daemon::IpcOutMsg::Cmd(cmd)) => {
+                                    if !write_cmd(&mut s, &cmd) {
+                                        return;
+                                    }
+                                }
+                                Some(crate::daemon::IpcOutMsg::Flush(ack)) => {
+                                    let _ = s.flush();
+                                    let _ = ack.send(());
+                                }
+                                None => {
+                                    out_open = false;
+                                }
+                            },
+                            cmd = cmd_rx.recv(), if cmd_open => match cmd {
+                                Some(cmd) => {
+                                    if !write_cmd(&mut s, &cmd) {
+                                        return;
+                                    }
+                                }
+                                None => {
+                                    cmd_open = false;
+                                }
+                            },
                         }
                     }
-                    Ok(crate::daemon::IpcOutMsg::Flush(ack)) => {
-                        let _ = s.flush();
-                        let _ = ack.send(());
-                        did_work = true;
-                    }
-                    Err(tmpsc::error::TryRecvError::Disconnected) => {
-                        if let Some(cmd) = cmd_rx.blocking_recv() {
+                });
+            } else {
+                while let Some(msg) = out_rx.blocking_recv() {
+                    match msg {
+                        crate::daemon::IpcOutMsg::Cmd(cmd) => {
                             if !write_cmd(&mut s, &cmd) {
                                 break;
                             }
-                            continue;
                         }
-                        break;
+                        crate::daemon::IpcOutMsg::Flush(ack) => {
+                            let _ = s.flush();
+                            let _ = ack.send(());
+                        }
                     }
-                    Err(tmpsc::error::TryRecvError::Empty) => {}
-                }
-                if !did_work {
-                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
             let (lock, cvar) = &*writer_flushed_bg;
