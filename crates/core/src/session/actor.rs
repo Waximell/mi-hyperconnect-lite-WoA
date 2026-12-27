@@ -843,8 +843,20 @@ impl PhysicalActor {
                 target: "session",
                 "[session] clearing timed-out UpgradeState::Client on full={full}"
             );
-            if let Some(c) = self.connections.get_mut(&full) {
-                c.upgrade = UpgradeState::None;
+            let had_upgrade = self
+                .connections
+                .get_mut(&full)
+                .map(|c| {
+                    let was = c.upgrade.is_client();
+                    c.upgrade = UpgradeState::None;
+                    was
+                })
+                .unwrap_or(false);
+            if had_upgrade
+                && self.transport.is_active()
+                && self.transport.kind() == crate::session::LinkKind::Lan
+            {
+                self.grant_fallback_grace();
             }
             self.fail_upgrade(full, "link upgrade negotiation timed out".into());
             self.fallback_quick_peer_port_to_lan(full).await;

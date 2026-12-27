@@ -332,11 +332,22 @@ impl Control {
         let sockets = tokio::select! {
             _ = context.cancelled() => bail!("file transfer task cancelled"),
             result = tokio::time::timeout(SETUP_TIMEOUT, async {
-                let mut sockets = Vec::with_capacity(lanes.into());
+                let mut set = tokio::task::JoinSet::new();
                 for _ in 0..lanes {
-                    let socket = crate::transport::net_bypass::bind_tcp_to_local(local)?;
-                    let stream = socket.connect(SocketAddr::from((peer, port))).await?;
-                    stream.set_nodelay(true)?;
+                    set.spawn(async move {
+                        let socket = crate::transport::net_bypass::bind_tcp_to_local(local)?;
+                        let stream = socket.connect(SocketAddr::from((peer, port))).await?;
+                        stream.set_nodelay(true)?;
+                        crate::transport::net_bypass::tune_tcp_stream_buffers(
+                            &stream,
+                            4 * 1024 * 1024,
+                        );
+                        Ok::<_, std::io::Error>(stream)
+                    });
+                }
+                let mut sockets = Vec::with_capacity(lanes.into());
+                while let Some(joined) = set.join_next().await {
+                    let stream = joined.map_err(std::io::Error::other)??;
                     sockets.push(stream);
                 }
                 Ok::<_, std::io::Error>(sockets)

@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.5.1 (2026-12-26)
+
+**互传加速与建连优化（定向 SSID 扫描 / ACM 快速回退 / 有线 PC 15s P2P 复用 / 并行 MiExpress 通道与 4 MiB TCP 缓冲）· 纯 Rust Windows 经典蓝牙 RFCOMM 入站通道 · 防火墙/剪贴板/会话/DPI 深度审查闭环修复**
+
+### 传输速度与建连优化
+- **Wi-Fi Direct 建连提速与有线 PC 复用（`crates/core/src/transport/p2p_win.rs`）**：
+  - 改用定向 `WlanScan(Some(ssid))`（150ms 等待）并注册 `WLAN_NOTIFICATION_SOURCE_ACM` 实时回调（按网卡 GUID 与目标 profile 精确过滤），两次 ACM 关联失败即快速回退局域网，已关联 L2 时避免重复 `WlanConnect`。
+  - 有线以太网 + Wi-Fi 双连 PC 新增 `15s` P2P SoftAP 复用保活（纯 Wi-Fi 笔记本仍保持传完即刻恢复原 Wi-Fi），连续发文件免重复切网。
+- **MiExpress TCP 发送端并发建连与缓冲调优（`crates/core/src/features/mishare/express.rs`）**：
+  - 8 通道改为 `JoinSet` 并发建连，并为发送端 socket 启用 `TCP_NODELAY` 与 `4 MiB` 收发缓冲调优。
+- **纯 Rust Windows 经典蓝牙 RFCOMM 服务（`crates/core/src/transport/ble/rfcomm_win.rs`、`ble/mod.rs`）**：
+  - 通过标准 Winsock2 `AF_BTH` / `BTHPROTO_RFCOMM` 注册小米 Lyra SDP UUID（`0000fcc0-36a2-11ea-8467-484d7e99a198`），零专有驱动与 UAC，带流式 `0x55 0xAA` 组帧、非阻塞入队、并发上限 16 与 10s 发送超时保护。
+
+### 深度审查修复与可靠性加固
+- **Windows 防火墙冲突检测与 COM 诊断（`crates/app/src/firewall.rs`、`diagnostics.rs`、`scripts/windows-dist/`）**：
+  - 一键放行后自动审计是否存在更高优先级的 TCP/UDP/ANY 入站 `BLOCK` 规则冲突并直接报错提示；诊断页改用只读 COM 枚举替代 `netsh` 解析，彻底消除中文系统 GBK 乱码与旧路径误判；批处理脚本统一转为标准 Windows `CRLF` 行尾并透传提权退出码。
+- **剪贴板同步与多设备稳定性（`crates/app/src/daemon.rs`、`crates/core/src/features/clipboard/`）**：
+  - 多设备同步仅在全部目标成功后提交去重状态；敏感/空剪贴板清空基线并支持 Windows 同内容重复制；新增 8 MiB 文本 / 64 MiB 图片上限提示与哨兵防刷日志；占用时重试 3 次，入站图片解码前后复核序号，发布前递增 `generation` 并在伴随文件拉取失败时保留已拉取文本/HTML。
+- **会话、MiShare 与 UI 边界修复（`crates/core/src/session/`、`mishare/receive.rs`、`crates/app/src/ui.rs`、`win32_window.rs`）**：
+  - 经由 `fail_upgrade` 与超时/取消切回 LAN 的 P2P 升级失败路径统一授予 10s `idle_timeout` 宽限期；所有文件落盘完成后尾部协议错误降级告警不再假报失败，空闲通道帧间重置静默退出。
+  - 修复双开阻断态（`ipc_blocked`）下禁止覆盖配置文件与重复托盘；补充 Win10 1607 `PMv1` DPI 回退与更新窗同缩放跨屏重钳；脱敏规则补充公网/CGNAT IPv4（仅保留 `169.254.0.0/16` 链路本地）。
+
+---
+
 ## v2.5.0 (2026-12-26)
 
 **新增 Windows 原生 BLE 靠近发现与非局域网 PC→手机直连 · 应用内原生 COM 防火墙一键 UAC 放行（零脚本防杀软误报）· 小米云端 `dm/lyra` 设备名同步与退出自动解绑 · 手机→电脑局域网/代理/大文件传输与 Win10 高 DPI 专项修复**

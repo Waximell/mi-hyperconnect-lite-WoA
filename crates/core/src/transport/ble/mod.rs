@@ -7,6 +7,8 @@ pub mod frame;
 pub mod link;
 #[cfg(target_os = "windows")]
 mod peripheral_win;
+#[cfg(target_os = "windows")]
+mod rfcomm_win;
 pub mod scan;
 #[cfg(target_os = "windows")]
 mod win;
@@ -33,6 +35,7 @@ pub struct BleChannel {
 enum PlatformChannel {
     Client(win::WinBleChannel),
     Server(peripheral_win::WinBleServerHandle),
+    Rfcomm(rfcomm_win::WinRfcommChannel),
 }
 
 struct BleChannelInner {
@@ -58,6 +61,7 @@ impl BleChannel {
             match &self.inner.platform {
                 PlatformChannel::Client(ch) => ch.send(payload).await,
                 PlatformChannel::Server(ch) => ch.send(payload).await,
+                PlatformChannel::Rfcomm(ch) => ch.send(payload).await,
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -83,6 +87,7 @@ impl BleChannel {
             match &self.inner.platform {
                 PlatformChannel::Client(ch) => ch.close().await,
                 PlatformChannel::Server(ch) => ch.close().await,
+                PlatformChannel::Rfcomm(ch) => ch.close().await,
             }
         }
         Ok(())
@@ -96,14 +101,18 @@ pub struct BleInboundConnection {
     pub channel: BleChannel,
 }
 
-/// Active background BLE Peripheral (0xFCC0 advertiser + GATT server). Dropping stops advertising.
+/// Active background BLE Peripheral (0xFCC0 advertiser + GATT server) and optional
+/// Classic Bluetooth RFCOMM server (`0000fcc0-36a2-11ea-8467-484d7e99a198`). Dropping stops both.
 pub struct BlePeripheral {
     #[cfg(target_os = "windows")]
     inner: peripheral_win::WinBlePeripheral,
+    #[cfg(target_os = "windows")]
+    _rfcomm: Option<rfcomm_win::WinRfcommServer>,
 }
 
 impl BlePeripheral {
-    /// Starts advertising Xiaomi Lyra `0xFCC0` service data and hosting the pairing-free GATT server.
+    /// Starts advertising Xiaomi Lyra `0xFCC0` service data, hosting the pairing-free GATT server,
+    /// and (on Windows) opening the standard Classic Bluetooth RFCOMM server (`AF_BTH`).
     pub fn start(
         account_uid: &str,
         device_name: &str,
@@ -111,9 +120,32 @@ impl BlePeripheral {
     ) -> Result<(Self, mpsc::Receiver<BleInboundConnection>)> {
         #[cfg(target_os = "windows")]
         {
-            let (inner, rx) =
+            let (inner, mut ble_rx) =
                 peripheral_win::WinBlePeripheral::start(account_uid, device_name, device_type)?;
-            Ok((Self { inner }, rx))
+            let (merged_tx, merged_rx) = mpsc::channel::<BleInboundConnection>(16);
+            let rfcomm = match rfcomm_win::WinRfcommServer::start(merged_tx.clone()) {
+                Ok(srv) => Some(srv),
+                Err(err) => {
+                    tracing::debug!(
+                        "[bt-rfcomm] Classic BT RFCOMM server unavailable (non-fatal): {err:#}"
+                    );
+                    None
+                }
+            };
+            tokio::spawn(async move {
+                while let Some(conn) = ble_rx.recv().await {
+                    if merged_tx.send(conn).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok((
+                Self {
+                    inner,
+                    _rfcomm: rfcomm,
+                },
+                merged_rx,
+            ))
         }
         #[cfg(not(target_os = "windows"))]
         {

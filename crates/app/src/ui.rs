@@ -211,6 +211,12 @@ pub struct MiApp {
     transfer: Option<TransferSnapshot>,
     logs: VecDeque<String>,
     daemon: Option<DaemonHandle>,
+    /// Held when GUI falls back to an in-process daemon so no duplicate daemon
+    /// can ever run concurrently with a background daemon (F-M4).
+    _in_process_daemon_guard: Option<crate::single_instance::InstanceGuard>,
+    /// True when IPC failed AND another daemon already holds the single-instance mutex:
+    /// blocks direct config writes, duplicate tray creation, and hide-to-tray (R-F1).
+    ipc_blocked: bool,
     preview_mode: bool,
     feature_hub_mode: bool,
     tray: Option<AppTray>,
@@ -321,8 +327,8 @@ impl MiApp {
         };
 
         let window_visible = Arc::new(AtomicBool::new(true));
-        let (daemon, tray) = if preview_mode {
-            (None, None)
+        let (daemon, tray, in_process_daemon_guard, ipc_fallback_err) = if preview_mode {
+            (None, None, None, None)
         } else {
             match crate::ipc::ensure_daemon_and_connect(
                 cc.egui_ctx.clone(),
@@ -333,66 +339,78 @@ impl MiApp {
                         let _ = h.tx.try_send(DaemonCommand::StartService);
                     }
                     // Remote daemon owns the system tray icon (avoids duplicate icons!).
-                    (Some(h), None)
+                    (Some(h), None, None, None)
                 }
                 Err(e) => {
-                    tracing::warn!("IPC unavailable, falling back to in-process daemon: {e:#}");
-                    let popup_tx = crate::popup_win32::spawn_popup_thread();
-                    let popup_sink = popup_tx.clone();
-                    let confirm_fn = crate::popup_win32::make_confirm_offer_fn(popup_tx);
-                    // Non-primary fallback: skip destructive P2P/partial startup cleanup,
-                    // but still forward transfer & clipboard popups like `main.rs` (M-26).
-                    let h = crate::daemon::spawn_daemon_with_sink(
-                        config.clone(),
-                        false,
-                        move |ev: &DaemonEvent| match ev {
-                            DaemonEvent::TransferUpdated(snap) => {
-                                if snap.as_ref().is_none_or(|s| s.show_popup) {
+                    // Never spawn a second daemon if a primary background daemon already holds
+                    // the single-instance mutex (prevents account/config/port races, F-M4).
+                    if let Some(daemon_guard) = crate::single_instance::acquire_daemon() {
+                        tracing::warn!("IPC unavailable, falling back to in-process daemon: {e:#}");
+                        let popup_tx = crate::popup_win32::spawn_popup_thread();
+                        let popup_sink = popup_tx.clone();
+                        let confirm_fn = crate::popup_win32::make_confirm_offer_fn(popup_tx);
+                        // Non-primary fallback: skip destructive P2P/partial startup cleanup,
+                        // but still forward transfer & clipboard popups like `main.rs` (M-26).
+                        let h = crate::daemon::spawn_daemon_with_sink(
+                            config.clone(),
+                            false,
+                            move |ev: &DaemonEvent| match ev {
+                                DaemonEvent::TransferUpdated(snap) => {
+                                    if snap.as_ref().is_none_or(|s| s.show_popup) {
+                                        let _ = popup_sink.send(
+                                            crate::popup_win32::PopupUpdate::Transfer(snap.clone()),
+                                        );
+                                    }
+                                }
+                                DaemonEvent::ClipboardToast {
+                                    direction,
+                                    preview,
+                                    kind,
+                                    meta,
+                                    thumb_path,
+                                } => {
                                     let _ = popup_sink.send(
-                                        crate::popup_win32::PopupUpdate::Transfer(snap.clone()),
+                                        crate::popup_win32::PopupUpdate::Clipboard(
+                                            crate::popup_win32::ClipboardToastPayload {
+                                                direction: direction.clone(),
+                                                preview: preview.clone(),
+                                                kind: kind.clone(),
+                                                meta: meta.clone(),
+                                                thumb_path: thumb_path.clone(),
+                                            },
+                                        ),
                                     );
                                 }
-                            }
-                            DaemonEvent::ClipboardToast {
-                                direction,
-                                preview,
-                                kind,
-                                meta,
-                                thumb_path,
-                            } => {
-                                let _ =
-                                    popup_sink.send(crate::popup_win32::PopupUpdate::Clipboard(
-                                        crate::popup_win32::ClipboardToastPayload {
-                                            direction: direction.clone(),
-                                            preview: preview.clone(),
-                                            kind: kind.clone(),
-                                            meta: meta.clone(),
-                                            thumb_path: thumb_path.clone(),
-                                        },
-                                    ));
-                            }
-                            _ => {}
-                        },
-                        Some((cc.egui_ctx.clone(), window_visible.clone())),
-                        Some(confirm_fn),
-                    );
-                    if config.setup_completed {
-                        let _ = h.tx.try_send(DaemonCommand::StartService);
-                    }
-                    let tr = if config.show_tray_icon {
-                        let ctx_wake = cc.egui_ctx.clone();
-                        AppTray::new(
-                            Arc::new(move || ctx_wake.request_repaint()),
-                            config.tray_open_mode,
-                        )
-                        .ok()
+                                _ => {}
+                            },
+                            Some((cc.egui_ctx.clone(), window_visible.clone())),
+                            Some(confirm_fn),
+                        );
+                        if config.setup_completed {
+                            let _ = h.tx.try_send(DaemonCommand::StartService);
+                        }
+                        let tr = if config.show_tray_icon {
+                            let ctx_wake = cc.egui_ctx.clone();
+                            AppTray::new(
+                                Arc::new(move || ctx_wake.request_repaint()),
+                                config.tray_open_mode,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        (Some(h), tr, Some(daemon_guard), None)
                     } else {
-                        None
-                    };
-                    (Some(h), tr)
+                        let msg = format!(
+                            "后台服务正在运行但本地 IPC 连接失败（{e}），已阻止重复启动服务；请从托盘重新打开或重启程序。"
+                        );
+                        tracing::error!("{msg}");
+                        (None, None, None, Some(msg))
+                    }
                 }
             }
         };
+        let daemon_is_none = daemon.is_none();
         let dir_presets = build_dir_presets();
         let (dir_exists, dir_check_rx, dir_check_gen, dir_check_started_at) = if preview_mode {
             (true, None, 0, None)
@@ -447,7 +465,7 @@ impl MiApp {
             qr_tex: None,
             show_qr_panel: false,
             qr_status,
-            session_status,
+            session_status: ipc_fallback_err.clone().unwrap_or(session_status),
             lan_pc_listening_port: None,
             lan_pc_advertising: false,
             devices,
@@ -459,11 +477,19 @@ impl MiApp {
             sending_files: Vec::new(),
             send_result_overlay: None,
             transfer: None,
-            logs: VecDeque::from([format!(
-                "小米互联轻量版 v{}（纯 Rust 原生协议）已启动",
-                env!("CARGO_PKG_VERSION")
-            )]),
+            logs: {
+                let mut logs = VecDeque::from([format!(
+                    "小米互联轻量版 v{}（纯 Rust 原生协议）已启动",
+                    env!("CARGO_PKG_VERSION")
+                )]);
+                if let Some(err) = ipc_fallback_err {
+                    logs.push_back(err);
+                }
+                logs
+            },
             daemon,
+            _in_process_daemon_guard: in_process_daemon_guard,
+            ipc_blocked: !preview_mode && daemon_is_none,
             preview_mode,
             feature_hub_mode: if preview_step == Some(4) || preview_step == Some(7) {
                 true
@@ -635,7 +661,7 @@ impl MiApp {
                     );
                     let _ = AppConfig::save_window_pos(is_send, pos);
                 }
-            } else {
+            } else if !self.ipc_blocked {
                 let _ = AppConfig::save_window_pos(is_send, pos);
             }
         }
@@ -929,6 +955,12 @@ impl MiApp {
                 self.logs
                     .push_back("保存设置指令未能入队（IPC 通道繁忙或已断开），请重试。".into());
             }
+        } else if self.ipc_blocked {
+            self.logs.push_back(
+                "未连接到后台服务，已阻止直接覆盖配置文件；请从系统托盘重新打开设置或重启程序。"
+                    .into(),
+            );
+            return;
         } else if !self.preview_mode {
             let cfg = self.config.clone();
             std::thread::spawn(move || {
@@ -936,7 +968,7 @@ impl MiApp {
             });
         }
         let is_remote = self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc);
-        if !is_remote {
+        if !is_remote && !self.ipc_blocked {
             if self.tray.is_none() && self.config.show_tray_icon && !self.preview_mode {
                 self.tray_state_mode = self.config.tray_open_mode;
                 let ctx_wake = ctx.clone();
@@ -958,7 +990,7 @@ impl MiApp {
     fn close_or_hide(&mut self, ctx: &egui::Context) {
         self.persist_window_pos_sync(ctx);
         let is_remote = self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc);
-        if is_remote {
+        if is_remote || self.ipc_blocked {
             // Drain recently queued UpdateConfig / StartService commands before
             // exiting the GUI process so settings are never dropped (H-05).
             if let Some(d) = &self.daemon {
@@ -4296,6 +4328,7 @@ pub struct UpdateWindowApp {
     last_window_w: f32,
     last_window_h: f32,
     last_pixels_per_point: f32,
+    last_work_area: Option<[f32; 2]>,
     dl_rx: Option<std::sync::mpsc::Receiver<UpdateDownloadMsg>>,
     dl_cancel: Option<Arc<AtomicBool>>,
     dl_done_signal: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
@@ -4331,6 +4364,7 @@ impl UpdateWindowApp {
             last_window_w: initial_w,
             last_window_h: initial_h,
             last_pixels_per_point: initial_ppp,
+            last_work_area: None,
             dl_rx: None,
             dl_cancel: None,
             dl_done_signal: None,
@@ -4551,11 +4585,18 @@ impl eframe::App for UpdateWindowApp {
             self.rounded_applied = true;
         }
         let ppp = ctx.pixels_per_point();
-        if (ppp - self.last_pixels_per_point).abs() > 0.01 {
+        let work_area = win32_window::window_work_area_logical_size(frame);
+        let work_area_changed = match (self.last_work_area, work_area) {
+            (Some([pw, ph]), Some([cw, ch])) => (pw - cw).abs() > 1.0 || (ph - ch).abs() > 1.0,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if (ppp - self.last_pixels_per_point).abs() > 0.01 || work_area_changed {
             self.last_pixels_per_point = ppp;
+            self.last_work_area = work_area;
             let [w, h] = clamped_window_size_for_work_area(
                 [UPDATE_WIN_W, UPDATE_WIN_H],
-                win32_window::window_work_area_logical_size(frame),
+                work_area,
                 self.native_titlebar,
             );
             if (self.last_window_w - w).abs() > 1.0 || (self.last_window_h - h).abs() > 1.0 {

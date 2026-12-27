@@ -265,13 +265,17 @@ mod imp {
         best.map(|(_, p)| p)
     }
 
-    /// Enable Per-Monitor V2 DPI awareness so Win32 tray popups and layered bitmaps
-    /// render at native physical pixels instead of being DWM-stretched and blurry.
+    /// Enable Per-Monitor V2 DPI awareness (falling back to Per-Monitor V1 on
+    /// Windows 10 1607 before system-DPI fallback, B-02) so Win32 tray popups and
+    /// layered bitmaps render at native physical pixels instead of being stretched.
     pub fn enable_dpi_awareness() {
         const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+        const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE: isize = -3;
         // SAFETY: Win32 DPI awareness APIs take constant sentinel values and are safe at startup.
         unsafe {
-            if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0
+                && SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) == 0
+            {
                 let _ = SetProcessDPIAware();
             }
         }

@@ -35,7 +35,11 @@ pub enum ClipboardSyncMode {
 /// the peer display name for ephemeral inbound endpoints.
 pub fn clipboard_peer_target_key(instance: &str, name: &str) -> String {
     let inst = instance.trim();
-    if !inst.is_empty() && !inst.starts_with("lan-in:") {
+    if !inst.is_empty()
+        && !inst.starts_with("lan-in:")
+        && !inst.starts_with("ble-in:")
+        && !inst.starts_with("rfcomm:")
+    {
         inst.to_ascii_lowercase()
     } else {
         name.trim().to_owned()

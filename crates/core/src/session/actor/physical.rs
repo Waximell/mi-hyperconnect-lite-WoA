@@ -308,6 +308,24 @@ impl PhysicalActor {
                 full,
                 reason: reason.clone(),
             });
+        // Clear any pending `UpgradeState::Client` and grant LAN fallback grace even
+        // when the failure occurred during negotiation (before `self.upgrade` became
+        // `PendingPhysical`, E-02).
+        let had_upgrade = self
+            .connections
+            .get_mut(&full)
+            .map(|connection| {
+                let was = connection.upgrade.is_client();
+                connection.upgrade = super::UpgradeState::None;
+                was
+            })
+            .unwrap_or(false);
+        if had_upgrade
+            && self.transport.is_active()
+            && self.transport.kind() == crate::session::LinkKind::Lan
+        {
+            self.grant_fallback_grace();
+        }
         if self
             .upgrade
             .as_ref()
@@ -327,9 +345,6 @@ impl PhysicalActor {
                     .transition(crate::session::SessionState::Active {
                         kind: self.transport.kind(),
                     });
-            }
-            if let Some(connection) = self.connections.get_mut(&full) {
-                connection.upgrade = super::UpgradeState::None;
             }
             let primary_networking = full == self.network_full;
             let keep_inbound_lan = self

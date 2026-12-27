@@ -29,7 +29,7 @@ use windows::{
             BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
         },
         GenericAttributeProfile::{
-            GattCharacteristicProperties, GattLocalCharacteristic,
+            GattCharacteristicProperties, GattCommunicationStatus, GattLocalCharacteristic,
             GattLocalCharacteristicParameters, GattProtectionLevel, GattServiceProvider,
             GattServiceProviderAdvertisementStatusChangedEventArgs,
             GattServiceProviderAdvertisingParameters, GattServiceProviderResult,
@@ -204,7 +204,12 @@ fn spawn_peer_sender(
                             let op = notify_char
                                 .NotifyValueForSubscribedClientAsync(&buf, &client)
                                 .context("NotifyValueForSubscribedClientAsync")?;
-                            let _ = op.get().context("await GATT notify")?;
+                            let notify_res = op.get().context("await GATT notify")?;
+                            if let Ok(status) = notify_res.Status()
+                                && status != GattCommunicationStatus::Success
+                            {
+                                anyhow::bail!("BLE GATT notify failed: status={status:?}");
+                            }
                         }
                         Ok(())
                     });
@@ -546,31 +551,51 @@ impl WinBlePeripheral {
                         let Ok(clients) = ch.SubscribedClients() else {
                             return;
                         };
-                        let count = clients.Size().unwrap_or(0);
+                        let Ok(count) = clients.Size() else {
+                            return;
+                        };
                         let mut active_ids =
                             std::collections::HashSet::with_capacity(count as usize);
+                        let mut enum_incomplete = false;
                         for i in 0..count {
                             let Ok(client) = clients.GetAt(i) else {
+                                enum_incomplete = true;
                                 continue;
                             };
                             let Ok(session) = client.Session() else {
+                                enum_incomplete = true;
                                 continue;
                             };
                             let Ok(dev_id) = session.DeviceId() else {
+                                enum_incomplete = true;
                                 continue;
                             };
                             let Ok(id_hstr) = dev_id.Id() else {
+                                enum_incomplete = true;
                                 continue;
                             };
                             let id = id_hstr.to_string();
                             active_ids.insert(id.clone());
                             let _ = ensure_peer(&sub_shared, &id, Some(client));
                         }
+                        if enum_incomplete {
+                            tracing::debug!(
+                                target: "ble",
+                                "[ble-srv] skipping disconnect sweep after partial SubscribedClients enumeration"
+                            );
+                            return;
+                        }
                         let mut map = sub_shared.peers.lock().unwrap_or_else(|e| e.into_inner());
                         let disconnected: Vec<String> = map
-                            .keys()
-                            .filter(|k| !active_ids.contains(*k))
-                            .cloned()
+                            .iter()
+                            .filter(|(k, p)| {
+                                !active_ids.contains(*k)
+                                    && p.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .client
+                                        .is_some()
+                            })
+                            .map(|(k, _)| k.clone())
                             .collect();
                         for id in disconnected {
                             if let Some(p) = map.remove(&id) {
@@ -625,36 +650,44 @@ impl WinBlePeripheral {
                             let write_opt = req
                                 .Option()
                                 .unwrap_or(GattWriteOption::WriteWithoutResponse);
-                            if write_opt == GattWriteOption::WriteWithResponse {
-                                let _ = req.Respond();
-                            }
-                            if peer_id.is_empty() || pkt.is_empty() {
-                                return Ok(());
-                            }
-                            let Some(peer_ref) = ensure_peer(&write_shared, &peer_id, None) else {
-                                return Ok(());
-                            };
-                            let mut g = peer_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            match g.assembler.feed(&pkt) {
-                                Ok(Some(frame)) => {
-                                    tracing::info!(
-                                        target: "ble",
-                                        "[ble-srv] RX assembled frame ({}B) from {}",
-                                        frame.len(),
-                                        format_peer_id_short(&peer_id)
-                                    );
-                                    if g.frame_tx.try_send(frame).is_err() {
-                                        tracing::warn!(target: "ble", "[ble-srv] RX frame channel full");
+                            let mut respond_err = false;
+                            if !peer_id.is_empty() && !pkt.is_empty() {
+                                if let Some(peer_ref) = ensure_peer(&write_shared, &peer_id, None) {
+                                    let mut g = peer_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                    match g.assembler.feed(&pkt) {
+                                        Ok(Some(frame)) => {
+                                            tracing::info!(
+                                                target: "ble",
+                                                "[ble-srv] RX assembled frame ({}B) from {}",
+                                                frame.len(),
+                                                format_peer_id_short(&peer_id)
+                                            );
+                                            if g.frame_tx.try_send(frame).is_err() {
+                                                tracing::warn!(target: "ble", "[ble-srv] RX frame channel full");
+                                                respond_err = true;
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                target: "ble",
+                                                "[ble-srv] dropped malformed RX pkt ({}B, hex={}): {err:#}",
+                                                pkt.len(),
+                                                hex::encode(&pkt[..pkt.len().min(32)])
+                                            );
+                                            respond_err = true;
+                                        }
                                     }
+                                } else {
+                                    respond_err = true;
                                 }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    tracing::warn!(
-                                        target: "ble",
-                                        "[ble-srv] dropped malformed RX pkt ({}B, hex={}): {err:#}",
-                                        pkt.len(),
-                                        hex::encode(&pkt[..pkt.len().min(32)])
-                                    );
+                            }
+                            if write_opt == GattWriteOption::WriteWithResponse {
+                                if respond_err {
+                                    // `0x0E` = ATT Unlikely Error so peer knows write was not accepted (E-14).
+                                    let _ = req.RespondWithProtocolError(0x0E);
+                                } else {
+                                    let _ = req.Respond();
                                 }
                             }
                             Ok(())

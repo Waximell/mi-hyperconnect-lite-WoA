@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "2.5.0",
+    [string]$Version = "2.5.1",
     [string]$DistRoot = "",
     [switch]$SkipBuild,
     [switch]$AllowStale
@@ -168,7 +168,15 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") "$pkgDir\T
 Copy-Item -LiteralPath (Join-Path $RepoRoot "CHANGELOG.md") "$pkgDir\CHANGELOG.md" -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") "$pkgDir\README.md" -Force
 Assert-NoReparsePointInTree -Path $winDist
-Get-ChildItem -LiteralPath $winDist -Force | Copy-Item -Destination $pkgDir -Recurse -Force
+foreach ($rel in $requiredWinDistFiles) {
+    $src = Join-Path $winDist $rel
+    $dst = Join-Path $pkgDir $rel
+    $dstDir = Split-Path -Path $dst -Parent
+    if (-not (Test-Path -LiteralPath $dstDir)) {
+        New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+    }
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+}
 
 Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
 

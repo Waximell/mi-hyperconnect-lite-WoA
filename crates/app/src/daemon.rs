@@ -298,6 +298,9 @@ struct SharedClipboardState {
     outbound_dir: PathBuf,
     peers: PeerClipboardMap,
     last_text: Arc<Mutex<String>>,
+    /// Dedicated signature for skipped oversized (>8 MiB) text so it never shares
+    /// namespace with normal user text in `last_text` (R2-F1).
+    last_oversized_text_sig: Arc<Mutex<Option<(usize, u64)>>>,
     last_img_hash: Arc<AtomicU64>,
     last_seq: Arc<AtomicU32>,
     in_flight_writes: Arc<AtomicUsize>,
@@ -1482,6 +1485,7 @@ impl SharedClipboardState {
             outbound_dir,
             peers: Arc::new(Mutex::new(BTreeMap::new())),
             last_text: Arc::new(Mutex::new(String::new())),
+            last_oversized_text_sig: Arc::new(Mutex::new(None)),
             last_img_hash: Arc::new(AtomicU64::new(0)),
             // Baseline to current OS clipboard sequence number so pre-existing clipboard
             // contents are never broadcast on startup or first connect.
@@ -4201,6 +4205,12 @@ where
                                     drop(ble_inbound_rx.take());
                                     drop(lan_listener.take());
                                     mdns_watcher.shutdown();
+                                    // Flush any parked wired-reuse P2P SoftAP profile so exiting
+                                    // inside the 15s window never leaves a stale Wi-Fi profile (R-01).
+                                    let _ = tokio::task::spawn_blocking(
+                                        mi_core::transport::p2p_win::flush_parked_p2p_guard,
+                                    )
+                                    .await;
                                     let keys: Vec<PeerKey> = sessions.keys().copied().collect();
                                     for key in keys {
                                         if let Some(peer) = sessions.remove(&key) {
@@ -4595,8 +4605,8 @@ where
                                             }
                                             Err(err) => {
                                                 let mapped = classify_arboard_error(err);
-                                                if matches!(mapped, ClipWriteOutcome::Busy(_)) && attempt == 0 {
-                                                    attempt = 1;
+                                                if matches!(mapped, ClipWriteOutcome::Busy(_)) && attempt < 3 {
+                                                    attempt += 1;
                                                     std::thread::sleep(Duration::from_millis(40));
                                                     continue;
                                                 }
@@ -4644,6 +4654,10 @@ where
                                 && first_img.mime_type.starts_with("image/")
                             {
                                 const MAX_CLIP_IMG_FILE_BYTES: u64 = 64 * 1024 * 1024;
+                                #[cfg(windows)]
+                                let seq_before_decode =
+                                    // SAFETY: `GetClipboardSequenceNumber` takes no arguments.
+                                    unsafe { win_clip::GetClipboardSequenceNumber() };
                                 let img_path = first_img.path.clone();
                                 let decoded = tokio::task::spawn_blocking(move || {
                                     let meta = std::fs::metadata(&img_path).ok()?;
@@ -4670,6 +4684,17 @@ where
                                     continue;
                                 };
                                 let _clip_op = cb_state.clip_op_lock.lock().await;
+                                #[cfg(windows)]
+                                {
+                                    // SAFETY: `GetClipboardSequenceNumber` takes no arguments.
+                                    let seq_now = unsafe { win_clip::GetClipboardSequenceNumber() };
+                                    if seq_before_decode != 0 && seq_now != seq_before_decode {
+                                        tracing::debug!(
+                                            "skipping stale inbound clipboard image: local clipboard changed during decode ({seq_before_decode} -> {seq_now})"
+                                        );
+                                        continue;
+                                    }
+                                }
                                 if cb_state.last_img_hash.load(Ordering::Acquire) == digest {
                                     continue;
                                 }
@@ -4734,8 +4759,8 @@ where
                                             }
                                             Err(err) => {
                                                 let mapped = classify_arboard_error(err);
-                                                if matches!(mapped, ClipWriteOutcome::Busy(_)) && attempt == 0 {
-                                                    attempt = 1;
+                                                if matches!(mapped, ClipWriteOutcome::Busy(_)) && attempt < 3 {
+                                                    attempt += 1;
                                                     std::thread::sleep(Duration::from_millis(40));
                                                     continue;
                                                 }
@@ -4926,21 +4951,33 @@ async fn central_clipboard_watcher_loop<F>(
                 #[cfg(not(windows))]
                 return LocalClipSnapshot::Empty;
             };
-            let read = if let Ok(txt) = sys_cb.get_text()
-                && !txt.is_empty()
-            {
-                LocalClipSnapshot::Text(txt)
-            } else if let Ok(img) = sys_cb.get_image() {
-                let raw = img.bytes.into_owned();
-                let digest = image_hash(img.width, img.height, &raw);
-                LocalClipSnapshot::Image {
-                    width: img.width as u32,
-                    height: img.height as u32,
-                    digest,
-                    raw,
+            let read = match sys_cb.get_text() {
+                Ok(txt) if !txt.is_empty() => LocalClipSnapshot::Text(txt),
+                Err(arboard::Error::ClipboardOccupied) => {
+                    #[cfg(windows)]
+                    return LocalClipSnapshot::Retry;
+                    #[cfg(not(windows))]
+                    return LocalClipSnapshot::Empty;
                 }
-            } else {
-                LocalClipSnapshot::Empty
+                _ => match sys_cb.get_image() {
+                    Ok(img) => {
+                        let raw = img.bytes.into_owned();
+                        let digest = image_hash(img.width, img.height, &raw);
+                        LocalClipSnapshot::Image {
+                            width: img.width as u32,
+                            height: img.height as u32,
+                            digest,
+                            raw,
+                        }
+                    }
+                    Err(arboard::Error::ClipboardOccupied) => {
+                        #[cfg(windows)]
+                        return LocalClipSnapshot::Retry;
+                        #[cfg(not(windows))]
+                        return LocalClipSnapshot::Empty;
+                    }
+                    Err(_) => LocalClipSnapshot::Empty,
+                },
             };
             #[cfg(windows)]
             // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
@@ -4987,14 +5024,50 @@ async fn central_clipboard_watcher_loop<F>(
                 continue;
             }
             if matches!(snap, LocalClipSnapshot::Sensitive) {
+                // Clear dedup baseline so re-copying an earlier non-sensitive item
+                // afterwards is never swallowed (C-03).
+                *lock_unpoisoned(&cb_state.last_text) = String::new();
+                *lock_unpoisoned(&cb_state.last_oversized_text_sig) = None;
+                cb_state.last_img_hash.store(0, Ordering::Release);
                 tracing::debug!("skipping sensitive clipboard item (exclusion marker present)");
                 continue;
             }
         }
+        const MAX_OUTBOUND_CLIP_TEXT_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_OUTBOUND_CLIP_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
         match snap {
             LocalClipSnapshot::Text(txt) => {
-                let changed = { *lock_unpoisoned(&cb_state.last_text) != txt };
+                if txt.len() > MAX_OUTBOUND_CLIP_TEXT_BYTES {
+                    // Store signature in a dedicated field so non-Windows polling does
+                    // not spam logs every 1.4s and user text can never collide (R-F2, R2-F1).
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for &b in txt.as_bytes() {
+                        h ^= u64::from(b);
+                        h = h.wrapping_mul(0x0100_0000_01b3);
+                    }
+                    let sig = Some((txt.len(), h));
+                    let mut last_sig = lock_unpoisoned(&cb_state.last_oversized_text_sig);
+                    if *last_sig != sig {
+                        *last_sig = sig;
+                        drop(last_sig);
+                        *lock_unpoisoned(&cb_state.last_text) = String::new();
+                        tracing::warn!(
+                            "skipping oversized outbound clipboard text ({} bytes > 8 MiB limit)",
+                            txt.len()
+                        );
+                        emit(DaemonEvent::Log(
+                            "剪贴板文本超过 8 MiB 上限，已跳过跨设备同步。".into(),
+                        ));
+                    }
+                    continue;
+                }
+                *lock_unpoisoned(&cb_state.last_oversized_text_sig) = None;
+                #[cfg(windows)]
+                let changed = cur_seq != prev_seq || *lock_unpoisoned(&cb_state.last_text) != txt;
+                #[cfg(not(windows))]
+                let changed = *lock_unpoisoned(&cb_state.last_text) != txt;
                 if changed {
+                    let mut eligible_count = 0usize;
                     let mut sent_names = Vec::new();
                     for (inst, name, cb) in &targets {
                         if account_epoch_shared.load(Ordering::Acquire) != watch_epoch
@@ -5006,16 +5079,22 @@ async fn central_clipboard_watcher_loop<F>(
                         if !lock_unpoisoned(&cfg).clipboard_allows_peer(inst, name) {
                             continue;
                         }
+                        eligible_count += 1;
                         if cb.send_text(&txt).await.is_ok() {
                             sent_names.push(name.clone());
                         }
                     }
-                    // Commit dedup state only after at least one send succeeds AND no
-                    // inbound clipboard write raced during the send (M-11, M-12).
+                    // Commit dedup state only when ALL eligible peers succeeded AND no
+                    // inbound clipboard write raced during the send (C-01, M-11, M-12).
                     let raced_inbound = cb_state.in_flight_writes.load(Ordering::Acquire) > 0
                         || cb_state.write_gen.load(Ordering::Acquire) != start_write_gen;
                     if !sent_names.is_empty() && !raced_inbound {
-                        *lock_unpoisoned(&cb_state.last_text) = txt.clone();
+                        if sent_names.len() == eligible_count {
+                            *lock_unpoisoned(&cb_state.last_text) = txt.clone();
+                        } else {
+                            // Partial delivery: clear text dedup so re-copying retries failed peers.
+                            *lock_unpoisoned(&cb_state.last_text) = String::new();
+                        }
                         let target_label = if sent_names.len() == 1 {
                             sent_names[0].clone()
                         } else {
@@ -5034,7 +5113,7 @@ async fn central_clipboard_watcher_loop<F>(
                                 thumb_path: None,
                             });
                         }
-                    } else {
+                    } else if eligible_count > 0 {
                         #[cfg(windows)]
                         let _ = cb_state.last_seq.compare_exchange(
                             cur_seq,
@@ -5050,7 +5129,17 @@ async fn central_clipboard_watcher_loop<F>(
                 height: he,
                 digest,
                 raw,
-            } if digest != cb_state.last_img_hash.load(Ordering::Acquire) => {
+            } if {
+                #[cfg(windows)]
+                {
+                    cur_seq != prev_seq || digest != cb_state.last_img_hash.load(Ordering::Acquire)
+                }
+                #[cfg(not(windows))]
+                {
+                    digest != cb_state.last_img_hash.load(Ordering::Acquire)
+                }
+            } =>
+            {
                 if account_epoch_shared.load(Ordering::Acquire) != watch_epoch
                     || !lock_unpoisoned(&cfg).clipboard_sync_enabled
                 {
@@ -5075,21 +5164,40 @@ async fn central_clipboard_watcher_loop<F>(
                         let _ = std::fs::remove_file(&tmp_path);
                         return None;
                     }
+                    let byte_len = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+                    if byte_len > MAX_OUTBOUND_CLIP_IMAGE_BYTES {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Some((None, byte_len));
+                    }
                     if std::fs::rename(&tmp_path, &final_path).is_err() {
                         let _ = std::fs::remove_file(&tmp_path);
                         return None;
                     }
-                    let byte_len = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
                     mi_core::clipboard::prune_cache_dir_with_protect(
                         &outbound_dir,
                         Some(&final_path),
                     );
-                    Some((final_path, byte_len))
+                    Some((Some(final_path), byte_len))
                 })
                 .await
                 .ok()
                 .flatten();
-                if let Some((tmp, byte_len)) = saved {
+                if let Some((None, byte_len)) = saved {
+                    // Commit image digest and clear text baselines so non-Windows polling
+                    // does not re-encode PNG every 1.4s and re-copying old text works (R-F2).
+                    cb_state.last_img_hash.store(digest, Ordering::Release);
+                    *lock_unpoisoned(&cb_state.last_text) = String::new();
+                    *lock_unpoisoned(&cb_state.last_oversized_text_sig) = None;
+                    tracing::warn!(
+                        "skipping oversized outbound clipboard image ({byte_len} bytes > 64 MiB limit)"
+                    );
+                    emit(DaemonEvent::Log(
+                        "剪贴板图片超过 64 MiB 上限，已跳过跨设备同步。".into(),
+                    ));
+                    continue;
+                }
+                if let Some((Some(tmp), byte_len)) = saved {
+                    let mut eligible_count = 0usize;
                     let mut sent_names = Vec::new();
                     for (inst, name, cb) in &targets {
                         if account_epoch_shared.load(Ordering::Acquire) != watch_epoch
@@ -5101,6 +5209,7 @@ async fn central_clipboard_watcher_loop<F>(
                         if !lock_unpoisoned(&cfg).clipboard_allows_peer(inst, name) {
                             continue;
                         }
+                        eligible_count += 1;
                         if cb
                             .publish(&ClipboardContent {
                                 text: None,
@@ -5119,9 +5228,12 @@ async fn central_clipboard_watcher_loop<F>(
                     let raced_inbound = cb_state.in_flight_writes.load(Ordering::Acquire) > 0
                         || cb_state.write_gen.load(Ordering::Acquire) != start_write_gen;
                     if !sent_names.is_empty() && !raced_inbound {
-                        // Commit image dedup state only after save AND publish succeed
-                        // and no inbound write raced (M-11, M-12).
-                        cb_state.last_img_hash.store(digest, Ordering::Release);
+                        // Commit image dedup state only when ALL eligible peers succeeded (C-01).
+                        if sent_names.len() == eligible_count {
+                            cb_state.last_img_hash.store(digest, Ordering::Release);
+                        } else {
+                            cb_state.last_img_hash.store(0, Ordering::Release);
+                        }
                         *lock_unpoisoned(&cb_state.last_text) = String::new();
                         let target_label = if sent_names.len() == 1 {
                             sent_names[0].clone()
@@ -5140,7 +5252,7 @@ async fn central_clipboard_watcher_loop<F>(
                                 thumb_path: Some(tmp.to_string_lossy().into_owned()),
                             });
                         }
-                    } else {
+                    } else if eligible_count > 0 {
                         #[cfg(windows)]
                         let _ = cb_state.last_seq.compare_exchange(
                             cur_seq,
@@ -5158,6 +5270,13 @@ async fn central_clipboard_watcher_loop<F>(
                         Ordering::Acquire,
                     );
                 }
+            }
+            LocalClipSnapshot::Empty => {
+                // Non-text/non-image copy (e.g. Explorer file copy): clear dedup baseline so
+                // re-copying the previous text/image afterwards is never swallowed (C-03).
+                *lock_unpoisoned(&cb_state.last_text) = String::new();
+                *lock_unpoisoned(&cb_state.last_oversized_text_sig) = None;
+                cb_state.last_img_hash.store(0, Ordering::Release);
             }
             _ => {}
         }

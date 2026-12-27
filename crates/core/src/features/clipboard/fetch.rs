@@ -204,7 +204,20 @@ async fn fetch_contents(
     metadata: &TopicAdvertisement,
 ) -> Result<ClipboardContent> {
     let (mut content, files) = fetch_text_contents(channel, incoming, metadata).await?;
-    content.files = fetch_files(context, channel, incoming, metadata, files).await?;
+    if !files.is_empty() {
+        match fetch_files(context, channel, incoming, metadata, files).await {
+            Ok(fetched_files) => content.files = fetched_files,
+            Err(err) if content.text.is_some() || content.html.is_some() => {
+                // Preserve already-fetched text/HTML instead of discarding it when a
+                // companion file fails (C-08).
+                tracing::warn!(
+                    "clipboard: file fetch failed for sequence={} but text/html succeeded; delivering text/html: {err:#}",
+                    metadata.sequence
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
     context.session.report_phase(format!(
         "clipboard: fetched full content sequence={} text={} html={} files={}",
         metadata.sequence,

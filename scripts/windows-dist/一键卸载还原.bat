@@ -30,7 +30,12 @@ echo 已保留 Windows 防火墙规则。
 goto :after_firewall_remove
 :remove_firewall
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\config-firewall.ps1" -Remove
+if errorlevel 1 (
+    echo 警告：防火墙规则移除未完成或已取消，可稍后以管理员身份运行 scripts\config-firewall.ps1 -Remove。
+) else (
+    echo 防火墙规则已移除。
+)
 :after_firewall_remove
 echo.
-echo 卸载还原完成。
+echo 卸载还原流程已结束，请确认上方无警告提示。
 pause

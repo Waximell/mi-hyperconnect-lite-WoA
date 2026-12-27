@@ -169,8 +169,17 @@ impl PhysicalActor {
             .get(&full)
             .is_some_and(|c| !c.outgoing && c.physical == 0 && self.transport.is_active());
         if keep_inbound_lan {
-            if let Some(connection) = self.connections.get_mut(&full) {
-                connection.upgrade = UpgradeState::None;
+            let had_upgrade = self
+                .connections
+                .get_mut(&full)
+                .map(|connection| {
+                    let was = connection.upgrade.is_client();
+                    connection.upgrade = UpgradeState::None;
+                    was
+                })
+                .unwrap_or(false);
+            if had_upgrade && self.transport.kind() == crate::session::LinkKind::Lan {
+                self.grant_fallback_grace();
             }
             self.fallback_quick_peer_port_to_lan(full).await;
             return Ok(());

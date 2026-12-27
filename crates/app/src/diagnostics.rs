@@ -702,11 +702,30 @@ fn parse_ipv4_at(bytes: &[u8], start: usize) -> Option<([u8; 4], usize)> {
     Some((octets, idx))
 }
 
-fn is_private_lan_ipv4([a, b, ..]: [u8; 4]) -> bool {
-    (a == 192 && b == 168)
+fn is_redactable_ipv4([a, b, c, d]: [u8; 4]) -> Option<&'static str> {
+    // Preserve loopback, unspecified, mDNS multicast (224.0.0.251), and broadcast.
+    if a == 0
+        || a == 127
+        || (a == 224 && b == 0 && c == 0 && d == 251)
+        || (a == 255 && b == 255 && c == 255 && d == 255)
+    {
+        return None;
+    }
+    if (a == 192 && b == 168)
         || a == 10
         || (a == 172 && (16..=31).contains(&b))
         || (a == 198 && (b == 18 || b == 19))
+    {
+        return Some("[LAN_IP]");
+    }
+    if a == 100 && (64..=127).contains(&b) {
+        return Some("[CGNAT_IP]");
+    }
+    // Redact public IPv4 addresses (F-L10), preserving RFC 3927 link-local 169.254.0.0/16.
+    if (1..=223).contains(&a) && !(a == 169 && b == 254) {
+        return Some("[PUBLIC_IP]");
+    }
+    None
 }
 
 fn redact_private_ipv4(input: &str) -> String {
@@ -720,7 +739,7 @@ fn redact_private_ipv4(input: &str) -> String {
         if prev_ok
             && bytes[i].is_ascii_digit()
             && let Some((octets, end)) = parse_ipv4_at(bytes, i)
-            && is_private_lan_ipv4(octets)
+            && let Some(tag) = is_redactable_ipv4(octets)
         {
             let next_ok = if end >= len {
                 true
@@ -732,7 +751,7 @@ fn redact_private_ipv4(input: &str) -> String {
                 true
             };
             if next_ok {
-                out.push_str("[LAN_IP]");
+                out.push_str(tag);
                 i = end;
                 continue;
             }
@@ -1108,7 +1127,7 @@ pub fn analyze_log_text(
             evidence: ev_36018,
             cause: "对端在认证完成后 5~36ms 内主动关闭了 pcmanager:miLyraShareTransfer（错误码 36018）。在 HyperOS 上常见于：电脑端未通过 PhysicalSync 声明 WifiCapabilities（v2.2.x 已自动检测本机 Wi-Fi 网卡并支持原生 P2P 接入）、电脑无可用 Wi-Fi 网卡/无线开关被关闭，或原版后台服务冲突。".into(),
             suggestion: format!(
-                "1) 确认已升级至最新版本（当前 v{}）并确认本机存在可用 Wi-Fi 网卡且无线开关已开启（若仅插有线以太网且无 Wi-Fi 网卡，部分 HyperOS 机型因未检测到 Wi-Fi 直连能力可能会立即返回 36018；有 Wi-Fi 时无需断开有线网，软件会自动临时接入手机 5GHz SoftAP 并自动恢复原 Wi-Fi）；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
+                "1) 确认已升级至最新版本（当前 v{}）、在设置中开启「高速传输（Wi-Fi 直连）」并确认本机存在可用 Wi-Fi 网卡且无线开关已开启（若仅插有线以太网且无 Wi-Fi 网卡，部分 HyperOS 机型因未检测到 Wi-Fi 直连能力可能会立即返回 36018；有 Wi-Fi 时无需断开有线网，开启高速传输后软件会自动临时接入手机 5GHz SoftAP 并自动恢复原 Wi-Fi）；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
                 env!("CARGO_PKG_VERSION")
             ),
         });
@@ -1371,18 +1390,34 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
         } else {
             env_notes.push("原版小米互联服务冲突检查：未检测到残留运行".into());
         }
-        match has_windows_firewall_rule() {
-            Some(true) => {
-                env_notes.push("Windows 防火墙规则：已检测到 mi-hyperconnect 放行规则".into())
+        match crate::firewall::inspect_windows_firewall_rules() {
+            Some(fw) if !fw.blocking_rules.is_empty() => {
+                extra_issues.push(DiagnosticIssue {
+                    severity: Severity::Error,
+                    title: "检测到 Windows 防火墙存在针对本程序的入站阻止（Block）规则".into(),
+                    count: fw.blocking_rules.len(),
+                    evidence: format!("阻止规则：{}", fw.blocking_rules.join(", ")),
+                    cause: "Windows 防火墙的阻止（Block）规则优先级高于允许（Allow）规则，即使已配置放行，手机仍无法连接到电脑。".into(),
+                    suggestion: "打开「高级安全 Windows Defender 防火墙 → 入站规则」，禁用或删除上述针对 mi-hyperconnect.exe 的阻止规则，再点击设置页「一键配置」。".into(),
+                });
             }
-            Some(false) => {
+            Some(fw) if fw.has_tcp_allow && fw.has_udp_allow => {
+                env_notes.push("Windows 防火墙规则：已检测到当前程序的 TCP+UDP 入站放行规则".into())
+            }
+            Some(fw) => {
+                let missing = match (fw.has_tcp_allow, fw.has_udp_allow) {
+                    (false, false) => "TCP 与 UDP",
+                    (false, true) => "TCP",
+                    (true, false) => "UDP",
+                    (true, true) => "",
+                };
                 extra_issues.push(DiagnosticIssue {
                     severity: Severity::Warn,
-                    title: "未检测到 mi-hyperconnect 防火墙入站放行规则".into(),
+                    title: "未检测到当前程序的完整防火墙入站放行规则".into(),
                     count: 1,
-                    evidence: "netsh advfirewall 未检索到包含 mi-hyperconnect 的规则".into(),
-                    cause: "若 Windows 防火墙启用且网络为默认拒绝入站，手机/平板向电脑发文件时 TCP 连接可能超时。".into(),
-                    suggestion: "在管理员 PowerShell 中仅针对本程序添加「专用网络 / 本地子网」TCP/UDP 入站允许规则（无需关闭全局防火墙）。".into(),
+                    evidence: format!("INetFwPolicy2 缺少当前可执行文件的 {missing} 入站 Allow 规则"),
+                    cause: "若 Windows 防火墙启用且网络为默认拒绝入站，手机/平板向电脑发文件时可能超时或无法发现。".into(),
+                    suggestion: "在「功能与设置」中点击「Windows 防火墙入站放行 → 一键配置」（仅放行本地子网 TCP/UDP，无需关闭全局防火墙）。".into(),
                 });
             }
             None => {}
@@ -1502,7 +1537,7 @@ fn detect_official_services() -> Option<Vec<String>> {
     (!found.is_empty()).then_some(found)
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn parse_firewall_inbound_allow_rule(netsh_output: &str) -> bool {
     // Parse each rule block so disabled, outbound, or Block rules never count
     // as an active inbound Allow rule (L-01).
@@ -1544,15 +1579,6 @@ fn parse_firewall_inbound_allow_rule(netsh_output: &str) -> bool {
         }
     }
     flush(matches_app, enabled, inbound, allow)
-}
-
-#[cfg(target_os = "windows")]
-fn has_windows_firewall_rule() -> Option<bool> {
-    let stdout = run_hidden_cmd(
-        "netsh.exe",
-        &["advfirewall", "firewall", "show", "rule", "name=all"],
-    )?;
-    Some(parse_firewall_inbound_allow_rule(&stdout))
 }
 
 /// Synthetic preview report used by `--preview-step 4` so screenshots never leak personal logs.
@@ -1712,14 +1738,18 @@ mod tests {
         }
         assert!(masked.contains("[LAN_IP]:54626"), "got: {masked}");
         assert!(masked.contains("dotend=[LAN_IP]."), "got: {masked}");
-        assert!(masked.contains("pub=8.8.8.8"), "got: {masked}");
-        assert!(masked.contains("low172=172.15.0.1"), "got: {masked}");
-        assert!(masked.contains("high172=172.32.0.1"), "got: {masked}");
-        assert!(masked.contains("non198=198.17.0.1"), "got: {masked}");
-        assert!(masked.contains("non198b=198.20.0.1"), "got: {masked}");
+        assert!(masked.contains("pub=[PUBLIC_IP]"), "got: {masked}");
+        assert!(masked.contains("low172=[PUBLIC_IP]"), "got: {masked}");
+        assert!(masked.contains("high172=[PUBLIC_IP]"), "got: {masked}");
+        assert!(masked.contains("non198=[PUBLIC_IP]"), "got: {masked}");
+        assert!(masked.contains("non198b=[PUBLIC_IP]"), "got: {masked}");
         assert!(masked.contains("winver=10.0.19045.5011"), "got: {masked}");
-        assert!(masked.contains("not10=110.1.2.3"), "got: {masked}");
+        assert!(masked.contains("not10=[PUBLIC_IP]"), "got: {masked}");
         assert!(masked.contains("five=10.1.2.3.4"), "got: {masked}");
+        assert_eq!(
+            redact_sensitive("cgnat=100.64.1.5 loop=127.0.0.1"),
+            "cgnat=[CGNAT_IP] loop=127.0.0.1"
+        );
         assert!(
             masked.contains("uuid=550e8400-e29b-41d4-a716-446655440000"),
             "got: {masked}"

@@ -726,16 +726,42 @@ async fn receive_express_task(
         };
         context.emit(TransferEvent::FileComplete(file.clone()));
         files.push(file);
-        control.end_receive(id).await?;
+        if let Err(err) = control.end_receive(id).await {
+            if files.len() == count {
+                // All files are already SHA-256 verified and atomically finalized on disk;
+                // never report a false transfer failure on trailing ack/disconnect (G-M1).
+                tracing::warn!(
+                    "[mishare receive] all {count} file(s) finalized, ignoring trailing end_receive error: {err:#}"
+                );
+                break;
+            }
+            return Err(err);
+        }
     }
-    check_trailing_lane_chunks(&mut lanes.chunks)?;
-    control.wait_message(TAG_COMPLETE, context).await?;
-    control
+    if let Err(err) = check_trailing_lane_chunks(&mut lanes.chunks) {
+        tracing::warn!(
+            "[mishare receive] all {} file(s) finalized, ignoring trailing lane chunk warning: {err:#}",
+            files.len()
+        );
+    }
+    if let Err(err) = control.wait_message(TAG_COMPLETE, context).await {
+        tracing::warn!(
+            "[mishare receive] all {} file(s) finalized, ignoring trailing TAG_COMPLETE error: {err:#}",
+            files.len()
+        );
+    } else if let Err(err) = control
         .send_bytes(&mishare::complete_response(request_id))
-        .await?;
-    // Give the sender time to receive FileSendCompleteResponse over KCP and
-    // close the channel cleanly before we send LogicalClose.
-    control.wait_peer_close(Duration::from_secs(2)).await;
+        .await
+    {
+        tracing::warn!(
+            "[mishare receive] all {} file(s) finalized, ignoring complete_response send error: {err:#}",
+            files.len()
+        );
+    } else {
+        // Give the sender time to receive FileSendCompleteResponse over KCP and
+        // close the channel cleanly before we send LogicalClose.
+        control.wait_peer_close(Duration::from_secs(2)).await;
+    }
     let ms = stream_start.elapsed().as_millis().max(1);
     let mbps = (transferred as f64 / (1024.0 * 1024.0)) / (ms as f64 / 1000.0);
     tracing::info!(
@@ -956,12 +982,30 @@ async fn read_lane(
     let mut header = [0u8; 10];
     let mut nonce_tag = [0u8; 28];
     // Do NOT apply `REPLY_TIMEOUT` while waiting for the first byte of the next
-    // frame on an idle lane (DS-M3): in `StreamMode::Ordered` or when the sender
-    // uses only a subset of the 8 TCP lanes, idle lanes remain silent for >60s
-    // during large transfers while `receive_express_task` enforces global idle
-    // and low-rate stall timeouts across all lanes. Once the first byte arrives,
-    // keep `REPLY_TIMEOUT` on the rest of the frame to catch mid-frame stalls.
-    while stream.read(&mut header[..1]).await? != 0 {
+    // frame on an idle lane (DS-M3), and treat a clean/reset close on an idle lane
+    // between frames as a benign lane exit rather than aborting the whole transfer
+    // (G-M3). If all lanes close prematurely, the main loop still fails with EOF;
+    // mid-frame stalls/truncations after byte 0 still propagate errors immediately.
+    loop {
+        match stream.read(&mut header[..1]).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                tracing::debug!(
+                    "[mishare receive] idle TCP lane closed between frames ({err}); exiting lane"
+                );
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        }
         timeout(REPLY_TIMEOUT, stream.read_exact(&mut header[1..]))
             .await
             .context("timed out reading MiExpress TCP lane header")??;

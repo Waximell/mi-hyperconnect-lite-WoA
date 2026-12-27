@@ -179,10 +179,12 @@ impl WinBleWatcher {
             windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementWatcherStoppedEventArgs,
         >::new(move |_sender, args| {
             let err = args.as_ref().and_then(|a| a.Error().ok());
-            stopped_state.stopped.store(true, Ordering::Release);
             if stopped_state.expecting_stop.swap(false, Ordering::AcqRel) {
+                // Expected Stop during restart/teardown: do NOT flip `stopped = true`
+                // because WinRT can deliver this event asynchronously after `Start()` (E-16).
                 tracing::debug!(target: "ble", "[ble] watcher stopped for restart/teardown: error={err:?}");
             } else {
+                stopped_state.stopped.store(true, Ordering::Release);
                 tracing::warn!(target: "ble", "[ble] watcher stopped unexpectedly: error={err:?}");
             }
             Ok(())

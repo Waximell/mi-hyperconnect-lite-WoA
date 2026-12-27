@@ -112,6 +112,144 @@ fn strip_verbatim_prefix(path: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FirewallInspection {
+    pub has_tcp_allow: bool,
+    pub has_udp_allow: bool,
+    pub blocking_rules: Vec<String>,
+}
+
+#[cfg(windows)]
+fn normalize_fw_app_path(raw: &str) -> String {
+    strip_verbatim_prefix(raw.trim()).to_ascii_lowercase()
+}
+
+/// Enumerates Windows Firewall rules via `INetFwRules::_NewEnum` to inspect active inbound
+/// Allow/Block rules matching `exe_norm` (lowercased, verbatim-stripped).
+#[cfg(windows)]
+fn inspect_rules_for_exe(
+    rules: &windows::Win32::NetworkManagement::WindowsFirewall::INetFwRules,
+    exe_norm: &str,
+) -> FirewallInspection {
+    use windows::{
+        Win32::{
+            Foundation::VARIANT_TRUE,
+            NetworkManagement::WindowsFirewall::{
+                INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_RULE_DIR_IN,
+            },
+            System::Ole::IEnumVARIANT,
+        },
+        core::{IUnknown, Interface, VARIANT},
+    };
+
+    const IPPROTO_ANY: i32 = 256;
+    const IPPROTO_TCP: i32 = 6;
+    const IPPROTO_UDP: i32 = 17;
+
+    let mut out = FirewallInspection::default();
+    // SAFETY: `rules` is a valid `INetFwRules` COM interface pointer.
+    let Ok(unk) = (unsafe { rules._NewEnum() }) else {
+        return out;
+    };
+    let Ok(enum_var) = unk.cast::<IEnumVARIANT>() else {
+        return out;
+    };
+
+    for _ in 0..8192 {
+        let mut batch = [VARIANT::default()];
+        let mut fetched = 0u32;
+        // SAFETY: `batch` is a valid 1-element `VARIANT` slice and `fetched` is writable.
+        let hr = unsafe { enum_var.Next(&mut batch, &mut fetched) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        let Ok(item_unk) = IUnknown::try_from(&batch[0]) else {
+            continue;
+        };
+        let Ok(rule) = item_unk.cast::<INetFwRule>() else {
+            continue;
+        };
+        // SAFETY: `rule` is a valid `INetFwRule` COM pointer extracted from the enumerator.
+        let (enabled, dir, action, proto, app_name, rule_name) = unsafe {
+            let enabled = rule.Enabled().ok() == Some(VARIANT_TRUE);
+            let dir = rule.Direction().ok();
+            let action = rule.Action().ok();
+            let proto = rule.Protocol().ok().unwrap_or(-1);
+            let app_name = rule.ApplicationName().ok().map(|b| b.to_string());
+            let rule_name = rule.Name().ok().map(|b| b.to_string()).unwrap_or_default();
+            (enabled, dir, action, proto, app_name, rule_name)
+        };
+        if !enabled || dir != Some(NET_FW_RULE_DIR_IN) {
+            continue;
+        }
+        let Some(app_name) = app_name else {
+            continue;
+        };
+        if normalize_fw_app_path(&app_name) != exe_norm {
+            continue;
+        }
+        if action == Some(NET_FW_ACTION_BLOCK) {
+            if matches!(proto, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_ANY)
+                && !rule_name.is_empty()
+                && !out.blocking_rules.contains(&rule_name)
+            {
+                out.blocking_rules.push(rule_name);
+            }
+        } else if action == Some(NET_FW_ACTION_ALLOW) {
+            match proto {
+                IPPROTO_TCP => out.has_tcp_allow = true,
+                IPPROTO_UDP => out.has_udp_allow = true,
+                IPPROTO_ANY => {
+                    out.has_tcp_allow = true;
+                    out.has_udp_allow = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Read-only COM inspection of Windows Defender Firewall rules for the current executable
+/// (no UAC required; avoids localized `netsh` GBK encoding issues, A-FW-02+03).
+#[cfg(windows)]
+pub fn inspect_windows_firewall_rules() -> Option<FirewallInspection> {
+    use windows::Win32::{
+        NetworkManagement::WindowsFirewall::{INetFwPolicy2, NetFwPolicy2},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        },
+    };
+
+    let exe = std::env::current_exe()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .ok()?;
+    let exe_norm = normalize_fw_app_path(&exe.to_string_lossy());
+
+    // SAFETY: Standard STA COM initialization paired with `CoUninitialize` only on success.
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let need_uninit = com_hr.is_ok();
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Paired with successful `CoInitializeEx` on the same thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _guard = ComGuard(need_uninit);
+
+    // SAFETY: `NetFwPolicy2` is a built-in Windows Firewall COM class (`FirewallAPI.dll`).
+    let policy: INetFwPolicy2 =
+        unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    // SAFETY: `policy` is a valid `INetFwPolicy2` COM interface pointer.
+    let rules = unsafe { policy.Rules() }.ok()?;
+    Some(inspect_rules_for_exe(&rules, &exe_norm))
+}
+
 /// Invoked inside the UAC-elevated `mi-hyperconnect.exe --configure-firewall` child process.
 /// Writes inbound local-subnet TCP/UDP rules directly via Windows `INetFwPolicy2` COM API.
 #[cfg(windows)]
@@ -208,6 +346,18 @@ pub fn apply_firewall_rules_elevated() -> Result<(), String> {
                 .Add(&rule)
                 .map_err(|e| format!("添加防火墙规则 {name} 失败：{e}"))?;
         }
+    }
+
+    // Detect higher-priority inbound Block rules for this executable (e.g. from clicking
+    // "Cancel" on Windows Defender Firewall's first-run prompt) so we never falsely report
+    // "configured" while inbound traffic is still blocked (A-FW-01).
+    let exe_norm = normalize_fw_app_path(&exe_str);
+    let audit = inspect_rules_for_exe(&rules, &exe_norm);
+    if !audit.blocking_rules.is_empty() {
+        return Err(format!(
+            "已写入放行规则，但检测到更高优先级的入站阻止规则（{}），请在 Windows 高级安全防火墙中禁用或删除该阻止规则",
+            audit.blocking_rules.join(" / ")
+        ));
     }
 
     Ok(())
