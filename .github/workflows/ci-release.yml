@@ -178,6 +178,12 @@ jobs:
                 throw "Windows release zip missing required file: $rel"
               }
             }
+            $forbidden = @("MiScreenShare.exe", "libmirror.dll", "avcodec.dll", "avutil.dll", "DuiLib.dll", "MiDropTransfer.dll", "SDL2.dll")
+            foreach ($bad in $forbidden) {
+              if (Get-ChildItem -LiteralPath $verifyDir -Recurse -Filter $bad -ErrorAction SilentlyContinue) {
+                throw "SECURITY VIOLATION: Forbidden official binary '$bad' found in release zip"
+              }
+            }
           } finally {
             if (Test-Path -LiteralPath $verifyDir) {
               Remove-Item -LiteralPath $verifyDir -Recurse -Force

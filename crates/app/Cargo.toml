@@ -17,18 +17,22 @@ mi-core.workspace = true
 ab_glyph = "0.2.33"
 anyhow.workspace = true
 arboard.workspace = true
+bytes.workspace = true
 clap.workspace = true
 directories.workspace = true
 eframe.workspace = true
 egui.workspace = true
+hex.workspace = true
 if-addrs.workspace = true
 image.workspace = true
 open.workspace = true
 qrcode.workspace = true
+rand.workspace = true
 raw-window-handle = "0.6"
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -40,8 +44,14 @@ wgpu = { version = "24", default-features = false, features = ["dx12"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
 ] }

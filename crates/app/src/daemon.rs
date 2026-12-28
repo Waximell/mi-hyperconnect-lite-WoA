@@ -2,6 +2,9 @@
 //! multi-device simultaneous Lyra sessions (phone + tablet online together!),
 //! MiShare bidirectional transfer (with directory expansion), and centralized
 //! cross-device clipboard sync with zero idle churn.
+#[path = "mirror_adapter.rs"]
+mod mirror_adapter;
+
 use mi_core::{
     Account, AccountRecord, AccountStore, AppConfig, ConnectOptions, DeviceProfile, QrLogin,
     ServiceRegion, Session, UpdateSource,
@@ -36,6 +39,9 @@ pub enum DaemonCommand {
     RefreshDevices,
     ConnectDevice(DeviceEndpoint),
     SendFiles(DeviceEndpoint, Vec<PathBuf>),
+    StartMirror(DeviceEndpoint),
+    StopMirror,
+    ReloadModules,
     UpdateConfig(AppConfig),
     UpdateWindowPos { is_send: bool, pos: [f32; 2] },
     StartService,
@@ -84,6 +90,10 @@ pub enum DaemonEvent {
     LanPcStatus {
         listening_port: Option<u16>,
         advertising: bool,
+    },
+    MirrorStateChanged {
+        active: bool,
+        device_name: Option<String>,
     },
     Log(String),
 }
@@ -1283,6 +1293,7 @@ async fn handle_inbound_ble_connection<F>(
         cb_state,
         clip_policy_rx,
         confirm_offer,
+        None,
         emit.clone(),
     );
     emit(DaemonEvent::Log(format!(
@@ -1405,6 +1416,38 @@ fn merge_devices_for_ui(
     out
 }
 
+/// Builds `ConnectOptions` for a LAN peer.
+///
+/// For non-PC peers (phones/tablets) with a usable local WLAN adapter, always
+/// advertise `WifiCapabilities::gc_capable()` and `p2p_device_address` in
+/// `PhysicalSync` so HyperOS devices do not immediately abort `miLyraShareTransfer`
+/// with `Close(36018)` (BUG-1), while gating actual P2P upgrades strictly on
+/// `prefer_p2p_upgrade = high_speed_transfer`.
+fn build_lan_connect_options(
+    device_name: String,
+    is_pc_peer: bool,
+    high_speed_transfer: bool,
+    wlan: Option<&mi_core::transport::p2p_win::WlanAdapterInfo>,
+) -> ConnectOptions {
+    let advertise_gc = !is_pc_peer && wlan.is_some();
+    let allow_p2p = !is_pc_peer && high_speed_transfer;
+    ConnectOptions {
+        device_name,
+        wifi_capabilities: if advertise_gc {
+            Some(mi_core::WifiCapabilities::gc_capable())
+        } else {
+            None
+        },
+        p2p_device_address: if advertise_gc {
+            wlan.map(|w| w.mac_address.clone())
+        } else {
+            None
+        },
+        prefer_p2p_upgrade: allow_p2p,
+        ..Default::default()
+    }
+}
+
 async fn connect_with_p2p(
     acc: &Account,
     mut ep: DeviceEndpoint,
@@ -1431,35 +1474,17 @@ async fn connect_with_p2p(
         ep.local_ip = wired_ip;
     }
     let is_pc_peer = mi_core::config::is_pc_device_type(ep.device_type);
-    // Align advertised P2P capabilities with `high_speed_transfer` (P1-H1):
-    // when high-speed transfer is disabled, do NOT advertise `gc_capable` or a
-    // P2P MAC during physical handshake so HyperOS phones stay on native LAN
-    // instead of initiating a P2P upgrade and aborting on in-place LAN downgrade.
     let allow_p2p = !is_pc_peer && high_speed_transfer;
+    let opts =
+        build_lan_connect_options(device_name, is_pc_peer, high_speed_transfer, wlan.as_ref());
     tracing::info!(
         target: "session",
         "[session] connect_with_p2p peer={} is_pc={} high_speed={} advertise_gc={}",
         ep.name,
         is_pc_peer,
         high_speed_transfer,
-        allow_p2p && wlan.is_some()
+        opts.wifi_capabilities.is_some()
     );
-    let opts = ConnectOptions {
-        device_name,
-        wifi_capabilities: if allow_p2p {
-            wlan.as_ref()
-                .map(|_| mi_core::WifiCapabilities::gc_capable())
-        } else {
-            None
-        },
-        p2p_device_address: if allow_p2p {
-            wlan.as_ref().map(|w| w.mac_address.clone())
-        } else {
-            None
-        },
-        prefer_p2p_upgrade: allow_p2p,
-        ..Default::default()
-    };
     let res = Session::connect(acc, &ep, opts)
         .await
         .map_err(|e| format!("{e:#}"));
@@ -2001,6 +2026,13 @@ where
                     None;
                 let mut ble_inbound_seq: u16 = 50000;
                 let mut ble_inbound_aborts: Vec<tokio::task::AbortHandle> = Vec::new();
+                let mirror_slot = ActiveMirrorSlot::default();
+                let initial_mirror_ready = matches!(
+                    mi_core::modules::inspect_module(mi_core::modules::MODULE_ID_MIRROR),
+                    mi_core::modules::ModuleStatus::Ready { .. }
+                );
+                let (mirror_ready_tx, mirror_ready_rx) =
+                    tokio::sync::watch::channel(initial_mirror_ready);
                 let ble_restarting = Arc::new(AtomicBool::new(false));
                 let mut ble_last_cycle = Instant::now();
                 let mut ble_last_start_attempt = Instant::now();
@@ -2278,6 +2310,7 @@ where
                             if let Some(peer) = sessions.remove(&key) {
                                 let _ = peer.abort_workers();
                             }
+                            mirror_slot.cancel_if_peer(key);
                             lock_unpoisoned(&cb_state.peers).remove(&key);
                             tracing::warn!("peer disconnected: {name} ({}:{}): {reason}", key.0, key.1);
                             emit(DaemonEvent::Log(format!("设备 {name} 已断开：{reason}")));
@@ -2312,6 +2345,7 @@ where
                                     connect_backoff.remove(&key);
                                     if let Some(old) = sessions.remove(&key) {
                                         let old_sess = old.abort_workers();
+                                        mirror_slot.cancel_if_peer(key);
                                         lock_unpoisoned(&cb_state.peers).remove(&key);
                                         tokio::spawn(async move { let _ = old_sess.close().await; });
                                     }
@@ -2334,6 +2368,7 @@ where
                                         cb_state.clone(),
                                         clip_policy_rx.clone(),
                                         confirm_offer.clone(),
+                                        Some((mirror_ready_rx.clone(), mirror_slot.clone())),
                                         emit.clone(),
                                     );
                                     emit(DaemonEvent::Log(format!(
@@ -2534,6 +2569,7 @@ where
                                     );
                                 }
                                 let old_keys: Vec<PeerKey> = sessions.keys().copied().collect();
+                                mirror_slot.stop_and_wait(Duration::from_millis(1000)).await;
                                 for k in old_keys {
                                     if let Some(peer) = sessions.remove(&k) {
                                         let s = peer.abort_workers();
@@ -2949,6 +2985,7 @@ where
                                         for key in stale {
                                             if let Some(peer) = sessions.remove(&key) {
                                                 let s = peer.abort_workers();
+                                                mirror_slot.cancel_if_peer(key);
                                                 lock_unpoisoned(&cb_state.peers).remove(&key);
                                                 tokio::spawn(async move { let _ = s.close().await; });
                                             }
@@ -3202,6 +3239,7 @@ where
                                     emit(DaemonEvent::QrStatus("已取消扫码登录。".into()));
                                 }
                                 DaemonCommand::Logout => {
+                                    mirror_slot.stop_and_wait(Duration::from_millis(1200)).await;
                                     {
                                         let mut gate = lock_unpoisoned(&login_gate);
                                         account_epoch = account_epoch.wrapping_add(1);
@@ -3237,7 +3275,7 @@ where
                                     for key in keys {
                                         if let Some(peer) = sessions.remove(&key) {
                                             let s = peer.abort_workers();
-                                            let _ = s.close().await;
+                                            let _ = s.close_for_logout().await;
                                         }
                                     }
                                     lock_unpoisoned(&cb_state.peers).clear();
@@ -3891,6 +3929,7 @@ where
                                         for (key, ep) in to_reconnect {
                                             if let Some(peer) = sessions.remove(&key) {
                                                 let s = peer.abort_workers();
+                                                mirror_slot.cancel_if_peer(key);
                                                 tokio::spawn(async move {
                                                     let _ = s.close().await;
                                                 });
@@ -4186,7 +4225,127 @@ where
                                         }
                                     }
                                 }
+                                DaemonCommand::ReloadModules => {
+                                    let ready = matches!(
+                                        mi_core::modules::inspect_module(
+                                            mi_core::modules::MODULE_ID_MIRROR
+                                        ),
+                                        mi_core::modules::ModuleStatus::Ready { .. }
+                                    );
+                                    let _ = mirror_ready_tx.send(ready);
+                                    if !ready {
+                                        mirror_slot
+                                            .stop_and_wait(Duration::from_millis(1200))
+                                            .await;
+                                    }
+                                    emit(DaemonEvent::Log(if ready {
+                                        "已识别妙享桌面模块且官方依赖就绪，已启用投屏入口。".into()
+                                    } else {
+                                        "妙享桌面模块未就绪或已卸载，已停用投屏监听。".into()
+                                    }));
+                                }
+                                DaemonCommand::StartMirror(ep) => {
+                                    mirror_slot.stop_and_wait(Duration::from_millis(1500)).await;
+                                    if mi_core::config::is_pc_device_type(ep.device_type) {
+                                        emit(DaemonEvent::Log(
+                                            "妙享桌面暂不支持投屏电脑端设备，请选择手机或平板。".into(),
+                                        ));
+                                        continue;
+                                    }
+                                    let Some((entry_path, runtime_dir)) = ready_mirror_module_paths()
+                                    else {
+                                        emit(DaemonEvent::Log(
+                                            "妙享桌面模块尚未安装或缺少官方运行依赖，请在「模块下载与管理」中安装并提取依赖。".into(),
+                                        ));
+                                        continue;
+                                    };
+                                    let Some(live_session) =
+                                        find_live_session_key_for_endpoint(&sessions, &ep)
+                                            .and_then(|k| sessions.get(&k))
+                                            .map(|p| p.session.clone())
+                                    else {
+                                        emit(DaemonEvent::Log(format!(
+                                            "无法启动 {} 的妙享桌面：请先点击「连接」建立局域网会话。",
+                                            ep.name
+                                        )));
+                                        continue;
+                                    };
+                                    let peer_key = (ep.ip, ep.port);
+                                    let (cancel_tx, cancel_rx) =
+                                        tokio::sync::watch::channel(false);
+                                    let Some(guard) = mirror_slot.try_claim(
+                                        peer_key,
+                                        ep.name.clone(),
+                                        cancel_tx,
+                                        emit.clone(),
+                                    ) else {
+                                        emit(DaemonEvent::Log(
+                                            "当前已有正在进行的妙享桌面投屏，请先结束当前投屏。".into(),
+                                        ));
+                                        continue;
+                                    };
+                                    let emit_m = emit.clone();
+                                    let ep_m = ep.clone();
+                                    let slot_for_task = mirror_slot.clone();
+                                    let handle = tokio::spawn(async move {
+                                        let _guard = guard;
+                                        emit_m(DaemonEvent::Log(format!(
+                                            "正在启动 {} 的妙享桌面（请在手机端确认投屏授权）…",
+                                            ep_m.name
+                                        )));
+                                        let (mirror, mirror_rx) =
+                                            match mi_core::mirror::MirrorSession::open(&live_session)
+                                                .await
+                                            {
+                                                Ok(v) => v,
+                                                Err(err) => {
+                                                    emit_m(DaemonEvent::Log(format!(
+                                                        "打开妙享桌面控制通道失败: {err:#}"
+                                                    )));
+                                                    return;
+                                                }
+                                            };
+                                        if let Err(err) = mirror.request_desktop().await {
+                                            emit_m(DaemonEvent::Log(format!(
+                                                "请求手机投屏失败: {err:#}"
+                                            )));
+                                            return;
+                                        }
+                                        let live_peer_ip = if live_session.peer_ip().is_unspecified() {
+                                            ep_m.ip
+                                        } else {
+                                            live_session.peer_ip()
+                                        };
+                                        let live_local_ip = if live_session.local_ip().is_unspecified() {
+                                            ep_m.local_ip
+                                        } else {
+                                            live_session.local_ip()
+                                        };
+                                        run_mirror_session_loop(
+                                            mirror,
+                                            mirror_rx,
+                                            ep_m.name.clone(),
+                                            live_peer_ip,
+                                            live_local_ip,
+                                            entry_path,
+                                            runtime_dir,
+                                            cancel_rx,
+                                            false,
+                                            emit_m.clone(),
+                                        )
+                                        .await;
+                                        emit_m(DaemonEvent::Log(format!(
+                                            "已关闭 {} 的妙享桌面。",
+                                            ep_m.name
+                                        )));
+                                    });
+                                    slot_for_task.set_handle(handle);
+                                }
+                                DaemonCommand::StopMirror => {
+                                    mirror_slot.stop_and_wait(Duration::from_millis(1200)).await;
+                                }
                                 DaemonCommand::Shutdown => {
+                                    mirror_slot.stop_and_wait(Duration::from_millis(1200)).await;
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }
@@ -4215,7 +4374,7 @@ where
                                     for key in keys {
                                         if let Some(peer) = sessions.remove(&key) {
                                             let s = peer.abort_workers();
-                                            let _ = s.close().await;
+                                            let _ = s.close_for_logout().await;
                                         }
                                     }
                                     lock_unpoisoned(&cb_state.peers).clear();
@@ -4278,6 +4437,328 @@ pub fn expand_send_paths(inputs: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+type ActiveMirrorEntry = (
+    PeerKey,
+    tokio::sync::watch::Sender<bool>,
+    Option<tokio::task::JoinHandle<()>>,
+);
+
+#[derive(Clone, Default)]
+struct ActiveMirrorSlot {
+    inner: Arc<Mutex<Option<ActiveMirrorEntry>>>,
+    idle_notify: Arc<tokio::sync::Notify>,
+}
+
+struct MirrorSessionGuard {
+    slot: ActiveMirrorSlot,
+    emit: Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+}
+
+impl Drop for MirrorSessionGuard {
+    fn drop(&mut self) {
+        *lock_unpoisoned(&self.slot.inner) = None;
+        self.slot.idle_notify.notify_waiters();
+        (self.emit)(DaemonEvent::MirrorStateChanged {
+            active: false,
+            device_name: None,
+        });
+    }
+}
+
+impl ActiveMirrorSlot {
+    fn try_claim<F>(
+        &self,
+        peer: PeerKey,
+        device_name: String,
+        cancel_tx: tokio::sync::watch::Sender<bool>,
+        emit: F,
+    ) -> Option<MirrorSessionGuard>
+    where
+        F: Fn(DaemonEvent) + Send + Sync + 'static,
+    {
+        let mut g = lock_unpoisoned(&self.inner);
+        if g.is_some() {
+            return None;
+        }
+        *g = Some((peer, cancel_tx, None));
+        drop(g);
+        let emit_arc: Arc<dyn Fn(DaemonEvent) + Send + Sync> = Arc::new(emit);
+        emit_arc(DaemonEvent::MirrorStateChanged {
+            active: true,
+            device_name: Some(device_name),
+        });
+        Some(MirrorSessionGuard {
+            slot: self.clone(),
+            emit: emit_arc,
+        })
+    }
+
+    fn set_handle(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Some(entry) = lock_unpoisoned(&self.inner).as_mut() {
+            entry.2 = Some(handle);
+        }
+    }
+
+    fn cancel_if_peer(&self, peer: PeerKey) {
+        let g = lock_unpoisoned(&self.inner);
+        if let Some((active_peer, cancel, _)) = g.as_ref()
+            && *active_peer == peer
+        {
+            let _ = cancel.send(true);
+        }
+    }
+
+    async fn stop_and_wait(&self, wait_limit: Duration) {
+        let notified = self.idle_notify.notified();
+        tokio::pin!(notified);
+        let (was_active, handle) = {
+            let mut g = lock_unpoisoned(&self.inner);
+            if let Some((_, cancel, handle)) = g.as_mut() {
+                let _ = cancel.send(true);
+                (true, handle.take())
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(mut h) = handle
+            && tokio::time::timeout(wait_limit, &mut h).await.is_err()
+        {
+            h.abort();
+        }
+        if was_active && lock_unpoisoned(&self.inner).is_some() {
+            let _ = tokio::time::timeout(wait_limit, notified).await;
+        }
+    }
+}
+
+fn ready_mirror_module_paths() -> Option<(PathBuf, PathBuf)> {
+    match mi_core::modules::verify_ready_mirror_module() {
+        Ok(paths) => Some(paths),
+        Err(err) => {
+            tracing::warn!("[mirror] module verification failed before launch: {err:#}");
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mirror_session_loop<F>(
+    mirror: mi_core::mirror::MirrorSession,
+    mut mirror_rx: tmpsc::Receiver<mi_core::mirror::MirrorEvent>,
+    device_name: String,
+    peer_ip: Ipv4Addr,
+    local_ip: Ipv4Addr,
+    entry_path: PathBuf,
+    runtime_dir: PathBuf,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    allow_send_app_confirm: bool,
+    emit: F,
+) where
+    F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
+{
+    let (input_tx, mut input_rx) = tmpsc::channel::<mirror_adapter::MirrorInputEvent>(256);
+    let mut cur_session_id: u64 = 0;
+    let mut cur_screen_id: u32 = 0;
+    let mut screen_size: (u32, u32) = (1080, 2400);
+    let mut plugin_cancel: Option<tokio::sync::watch::Sender<bool>> = None;
+    let mut host_events_tx: Option<tmpsc::Sender<mirror_adapter::HostEvent>> = None;
+    let mut plugin_port_active: u16 = 0;
+    let (done_tx, mut done_rx) = tmpsc::channel::<u64>(4);
+    let mut generation: u64 = 0;
+    let mut send_app_ready = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = async {
+                if *cancel_rx.borrow() {
+                    return;
+                }
+                while cancel_rx.changed().await.is_ok() {
+                    if *cancel_rx.borrow() {
+                        return;
+                    }
+                }
+            } => {
+                break;
+            }
+            Some(done_gen) = done_rx.recv() => {
+                if done_gen == generation {
+                    break;
+                }
+            }
+            Some(ev) = mirror_rx.recv() => {
+                match ev {
+                    mi_core::mirror::MirrorEvent::SimpleEvent(ev)
+                        if allow_send_app_confirm
+                            && !send_app_ready
+                            && plugin_port_active == 0
+                            && ev.event == Some(16)
+                            && ev.int_value == Some(2) =>
+                    {
+                        if let Err(e) = mirror.accept_send_app().await {
+                            tracing::warn!("[mirror] send-app confirmation failed: {e:#}");
+                            break;
+                        }
+                        tracing::info!("[mirror] confirmed phone send-app preparation");
+                        send_app_ready = true;
+                    }
+                    mi_core::mirror::MirrorEvent::ScreenUpdated(upd) => {
+                        let sid = upd.session_id.unwrap_or(cur_session_id);
+                        let scid = upd.screen_id.unwrap_or(cur_screen_id);
+                        let identity_changed = (cur_session_id, cur_screen_id) != (sid, scid);
+                        cur_session_id = sid;
+                        cur_screen_id = scid;
+                        if identity_changed {
+                            screen_size = (1080, 2400);
+                        }
+                        let rw = upd
+                            .real_width
+                            .filter(|v| *v > 0)
+                            .or(upd.width.filter(|v| *v > 0))
+                            .unwrap_or(screen_size.0)
+                            .min(8192);
+                        let rh = upd
+                            .real_height
+                            .filter(|v| *v > 0)
+                            .or(upd.height.filter(|v| *v > 0))
+                            .unwrap_or(screen_size.1)
+                            .min(8192);
+                        screen_size = (rw, rh);
+                        if let Err(e) = mirror.ack_screen(sid, scid).await {
+                            tracing::warn!("[mirror] ScreenAck failed: {e:#}");
+                            break;
+                        }
+                        if let Some(port) = upd.port
+                            && port > 0
+                            && port <= u32::from(u16::MAX)
+                            && (identity_changed || (port as u16) != plugin_port_active)
+                        {
+                            if let Some(old_c) = plugin_cancel.take() {
+                                let _ = old_c.send(true);
+                            }
+                            if let Err(e) = mirror.sync_audio_focus(sid, scid).await {
+                                tracing::warn!("[mirror] audio focus sync: {e}");
+                            }
+                            plugin_port_active = port as u16;
+                            let (p_tx, p_rx) = tokio::sync::watch::channel(false);
+                            plugin_cancel = Some(p_tx);
+                            let (he_tx, he_rx) = tmpsc::channel::<mirror_adapter::HostEvent>(16);
+                            host_events_tx = Some(he_tx);
+                            let launch = mirror_adapter::PluginLaunchConfig {
+                                entry_path: entry_path.clone(),
+                                runtime_dir: runtime_dir.clone(),
+                                log_dir: paths::logs_dir(),
+                                device_name: device_name.clone(),
+                                session_id: sid,
+                                screen_id: scid,
+                                width: rw,
+                                height: rh,
+                                volume: upd.volume.unwrap_or_default(),
+                                supports_volume: upd.supports_volume.unwrap_or_default(),
+                            };
+                            let cfg_rtsp = mi_core::mirror::WfdSinkConfig {
+                                peer_ip,
+                                peer_port: plugin_port_active,
+                                local_ip,
+                                prefer_tcp_interleaved: false,
+                                support_hevc: false,
+                            };
+                            let emit_r = emit.clone();
+                            let input_tx_r = input_tx.clone();
+                            let done_tx_r = done_tx.clone();
+                            generation = generation.wrapping_add(1);
+                            let current = generation;
+                            emit(DaemonEvent::Log(format!(
+                                "妙享桌面插件已启动：{device_name}（{rw}×{rh}）"
+                            )));
+                            tokio::spawn(async move {
+                                if let Err(err) = mirror_adapter::run_plugin(
+                                    cfg_rtsp,
+                                    launch,
+                                    input_tx_r,
+                                    he_rx,
+                                    p_rx,
+                                )
+                                .await
+                                {
+                                    tracing::warn!("[mirror-plugin] ended: {err:#}");
+                                    emit_r(DaemonEvent::Log(format!(
+                                        "妙享桌面插件已退出: {err:#}"
+                                    )));
+                                }
+                                let _ = done_tx_r.send(current).await;
+                            });
+                        } else if let Some(tx) = &host_events_tx {
+                            let _ = tx
+                                .try_send(mirror_adapter::HostEvent::ScreenUpdate {
+                                    session_id: sid,
+                                    screen_id: scid,
+                                    device_name: device_name.clone(),
+                                    width: rw,
+                                    height: rh,
+                                    real_width: rw,
+                                    real_height: rh,
+                                    landscape: rw > rh,
+                                    app_name: String::new(),
+                                    package: String::new(),
+                                    volume: upd.volume.unwrap_or_default(),
+                                    supports_volume: upd.supports_volume.unwrap_or_default(),
+                                });
+                        }
+                    }
+                    mi_core::mirror::MirrorEvent::Closed(reason) => {
+                        emit(DaemonEvent::Log(format!("妙享桌面已断开: {reason}")));
+                        break;
+                    }
+                    mi_core::mirror::MirrorEvent::AudioFocus(_)
+                    | mi_core::mirror::MirrorEvent::SimpleEvent(_) => {}
+                }
+            }
+            Some(inp) = input_rx.recv() => {
+                match inp {
+                    mirror_adapter::MirrorInputEvent::OfficialInput(sid, scid, frame) => {
+                        if (sid, scid) == (cur_session_id, cur_screen_id)
+                            && let Err(e) = mirror.forward_input(scid, &frame).await
+                        {
+                            tracing::warn!("[mirror] input forwarding failed: {e:#}");
+                        }
+                    }
+                    mirror_adapter::MirrorInputEvent::Mouse { action, state, x, y, scroll } => {
+                        let _ = mirror
+                            .send_mouse(cur_session_id, cur_screen_id, action, state, x, y, scroll)
+                            .await;
+                    }
+                    mirror_adapter::MirrorInputEvent::Key { android_keycode, meta, down } => {
+                        let _ = mirror
+                            .send_key(cur_session_id, cur_screen_id, android_keycode, meta, down)
+                            .await;
+                    }
+                    mirror_adapter::MirrorInputEvent::Text(text) => {
+                        let _ = mirror.send_text(cur_session_id, cur_screen_id, &text).await;
+                    }
+                    mirror_adapter::MirrorInputEvent::FirstFrame(w, h) => {
+                        emit(DaemonEvent::Log(format!("妙享桌面首帧已提交显示 {w}×{h}")));
+                    }
+                    mirror_adapter::MirrorInputEvent::Volume(level) => {
+                        let _ = mirror.set_volume(level).await;
+                    }
+                    mirror_adapter::MirrorInputEvent::WindowClosed => break,
+                }
+            }
+            else => break,
+        }
+    }
+
+    if let Some(pc) = plugin_cancel.take() {
+        let _ = pc.send(true);
+    }
+    if cur_session_id != 0 {
+        let _ = mirror.destroy_screen(cur_session_id, cur_screen_id).await;
+    }
+    mirror.stop();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_peer_workers<F>(
     live_key: Arc<Mutex<PeerKey>>,
@@ -4291,6 +4772,7 @@ fn spawn_peer_workers<F>(
     cb_state: SharedClipboardState,
     clip_policy_rx: tokio::sync::watch::Receiver<ClipboardSyncPolicy>,
     confirm_offer: Option<PeerConfirmOfferFn>,
+    mirror_ctx: Option<(tokio::sync::watch::Receiver<bool>, ActiveMirrorSlot)>,
     emit: F,
 ) -> (SupervisedTask, SupervisedTask)
 where
@@ -4298,6 +4780,69 @@ where
 {
     let peer_label = lock_unpoisoned(&peer_identity).1.clone();
     let peer_ip = lock_unpoisoned(&live_key).0;
+    // 0. Optional inbound phone-initiated Mirror ("妙享桌面") listener.
+    // Sleeps silently with zero `accept_channel(CAST)` overhead when `mi-mirror` is not Ready.
+    if let Some((mut ready_rx, mirror_slot)) = mirror_ctx {
+        let sess_cast = session.clone();
+        let emit_cast = emit.clone();
+        let peer_name_cast = peer_label.clone();
+        let live_key_cast = live_key.clone();
+        let local_ip_cast = local_ip;
+        let peer_ip_cast = peer_ip;
+        tokio::spawn(async move {
+            loop {
+                if sess_cast.is_closed() {
+                    break;
+                }
+                while !*ready_rx.borrow() {
+                    if sess_cast.is_closed() || ready_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+                let Ok((mirror, mirror_rx)) =
+                    mi_core::mirror::MirrorSession::accept(&sess_cast).await
+                else {
+                    break;
+                };
+                let Some((entry_path, runtime_dir)) = ready_mirror_module_paths() else {
+                    mirror.stop();
+                    continue;
+                };
+                let key = *lock_unpoisoned(&live_key_cast);
+                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                let Some(guard) = mirror_slot.try_claim(
+                    key,
+                    peer_name_cast.clone(),
+                    cancel_tx,
+                    emit_cast.clone(),
+                ) else {
+                    emit_cast(DaemonEvent::Log(
+                        "收到手机发起的妙享桌面请求，但当前已有活跃投屏会话。".into(),
+                    ));
+                    mirror.stop();
+                    continue;
+                };
+                emit_cast(DaemonEvent::Log(format!(
+                    "收到 {} 主动发起的妙享桌面投屏请求，正在启动插件…",
+                    peer_name_cast
+                )));
+                run_mirror_session_loop(
+                    mirror,
+                    mirror_rx,
+                    peer_name_cast.clone(),
+                    peer_ip_cast,
+                    local_ip_cast,
+                    entry_path,
+                    runtime_dir,
+                    cancel_rx,
+                    true,
+                    emit_cast.clone(),
+                )
+                .await;
+                drop(guard);
+            }
+        });
+    }
     // 1. Per-device MiShare receive loop.
     let mishare = MiShare::new(session.clone(), device_name);
     let sess_r = session.clone();
@@ -4951,33 +5496,77 @@ async fn central_clipboard_watcher_loop<F>(
                 #[cfg(not(windows))]
                 return LocalClipSnapshot::Empty;
             };
-            let read = match sys_cb.get_text() {
-                Ok(txt) if !txt.is_empty() => LocalClipSnapshot::Text(txt),
-                Err(arboard::Error::ClipboardOccupied) => {
-                    #[cfg(windows)]
-                    return LocalClipSnapshot::Retry;
-                    #[cfg(not(windows))]
-                    return LocalClipSnapshot::Empty;
-                }
-                _ => match sys_cb.get_image() {
-                    Ok(img) => {
-                        let raw = img.bytes.into_owned();
-                        let digest = image_hash(img.width, img.height, &raw);
-                        LocalClipSnapshot::Image {
-                            width: img.width as u32,
-                            height: img.height as u32,
-                            digest,
-                            raw,
+            let read = {
+                #[cfg(windows)]
+                {
+                    let has_win_img = win_clip::has_image_format();
+                    match sys_cb.get_text() {
+                        Ok(txt)
+                            if !txt.is_empty()
+                                && !(has_win_img && looks_like_single_image_path(&txt)) =>
+                        {
+                            LocalClipSnapshot::Text(txt)
                         }
+                        Err(arboard::Error::ClipboardOccupied) => {
+                            return LocalClipSnapshot::Retry;
+                        }
+                        _ => match win_clip::read_clipboard_image() {
+                            win_clip::WinClipImageRead::Image { width, height, raw } => {
+                                let digest = image_hash(width as usize, height as usize, &raw);
+                                LocalClipSnapshot::Image {
+                                    width,
+                                    height,
+                                    digest,
+                                    raw,
+                                }
+                            }
+                            win_clip::WinClipImageRead::Retry => {
+                                return LocalClipSnapshot::Retry;
+                            }
+                            win_clip::WinClipImageRead::Empty => match sys_cb.get_image() {
+                                Ok(img) => {
+                                    let raw = img.bytes.into_owned();
+                                    let digest = image_hash(img.width, img.height, &raw);
+                                    LocalClipSnapshot::Image {
+                                        width: img.width as u32,
+                                        height: img.height as u32,
+                                        digest,
+                                        raw,
+                                    }
+                                }
+                                Err(arboard::Error::ClipboardOccupied) => {
+                                    return LocalClipSnapshot::Retry;
+                                }
+                                Err(_) => LocalClipSnapshot::Empty,
+                            },
+                        },
                     }
-                    Err(arboard::Error::ClipboardOccupied) => {
-                        #[cfg(windows)]
-                        return LocalClipSnapshot::Retry;
-                        #[cfg(not(windows))]
-                        return LocalClipSnapshot::Empty;
+                }
+                #[cfg(not(windows))]
+                {
+                    match sys_cb.get_text() {
+                        Ok(txt) if !txt.is_empty() => LocalClipSnapshot::Text(txt),
+                        Err(arboard::Error::ClipboardOccupied) => {
+                            return LocalClipSnapshot::Empty;
+                        }
+                        _ => match sys_cb.get_image() {
+                            Ok(img) => {
+                                let raw = img.bytes.into_owned();
+                                let digest = image_hash(img.width, img.height, &raw);
+                                LocalClipSnapshot::Image {
+                                    width: img.width as u32,
+                                    height: img.height as u32,
+                                    digest,
+                                    raw,
+                                }
+                            }
+                            Err(arboard::Error::ClipboardOccupied) => {
+                                return LocalClipSnapshot::Empty;
+                            }
+                            Err(_) => LocalClipSnapshot::Empty,
+                        },
                     }
-                    Err(_) => LocalClipSnapshot::Empty,
-                },
+                }
             };
             #[cfg(windows)]
             // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
@@ -5451,12 +6040,323 @@ fn image_hash(width: usize, height: usize, bytes: &[u8]) -> u64 {
     h
 }
 
+/// Returns `true` when `txt` is a single local image file path (e.g. placed on the
+/// clipboard alongside `"PNG"`/`CF_DIB` by screenshot tools like PixPin / Snipaste).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn looks_like_single_image_path(txt: &str) -> bool {
+    let trimmed = txt.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_image_ext = lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".bmp");
+    if !is_image_ext {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let has_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    has_win_drive
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with('/')
+        || lower.starts_with("file:///")
+}
+
+/// Prepends a 14-byte `BITMAPFILEHEADER` to a raw Windows `CF_DIB` / `CF_DIBV5` payload
+/// so `image::load_from_memory` can decode 24bpp/32bpp/BI_BITFIELDS/top-down DIBs cleanly.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wrap_dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let colors_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+
+    let palette_entries = if colors_used > 0 {
+        colors_used
+    } else if bit_count <= 8 {
+        1usize << bit_count
+    } else {
+        0
+    };
+    let palette_bytes = palette_entries.checked_mul(4)?;
+    // For BITMAPINFOHEADER (40 bytes) with BI_BITFIELDS (3), 3 DWORD color masks follow
+    // immediately after the 40-byte header; V4/V5 headers already embed the masks.
+    let extra_masks = if header_size == 40 && compression == 3 {
+        12
+    } else {
+        0
+    };
+    let pixel_offset = 14usize
+        .checked_add(header_size)?
+        .checked_add(extra_masks)?
+        .checked_add(palette_bytes)?;
+    let total_size = 14usize.checked_add(dib.len())?;
+    if pixel_offset > total_size || total_size > u32::MAX as usize {
+        return None;
+    }
+
+    let mut bmp = Vec::with_capacity(total_size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(total_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&(pixel_offset as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
+/// Qt/GDI screenshot tools (e.g. PixPin, Snipaste) often write 32bpp `CF_DIB` (`BI_RGB`)
+/// with the unused 4th byte set to `0x00`. If every pixel's alpha is `0`, treat the frame
+/// as opaque (`0xFF`) so the synced PNG is never blank/transparent.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn fix_all_zero_alpha(rgba: &mut [u8]) {
+    let (pixels, _) = rgba.as_chunks_mut::<4>();
+    if !pixels.is_empty() && pixels.iter().all(|px| px[3] == 0) {
+        for px in pixels {
+            px[3] = 255;
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win_clip {
     use core::ffi::c_void;
     use std::sync::OnceLock;
 
     const GMEM_MOVEABLE: u32 = 0x0002;
+    const CF_DIB: u32 = 8;
+    const CF_HDROP: u32 = 15;
+    const CF_DIBV5: u32 = 17;
+    const MAX_WIN_CLIP_IMAGE_RAW_BYTES: usize = 48 * 1024 * 1024;
+    const MAX_WIN_CLIP_IMAGE_DIM: u32 = 12_000;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragQueryFileW(h_drop: isize, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+    }
+
+    pub(super) enum WinClipImageRead {
+        Image {
+            width: u32,
+            height: u32,
+            raw: Vec<u8>,
+        },
+        Empty,
+        Retry,
+    }
+
+    fn fmt_png() -> u32 {
+        static FMT: OnceLock<u32> = OnceLock::new();
+        format_id(&FMT, "PNG")
+    }
+
+    pub(super) fn has_image_format() -> bool {
+        is_available(fmt_png()) || is_available(CF_DIBV5) || is_available(CF_DIB)
+    }
+
+    /// Requires an active `OpenClipboard` lock held by the caller.
+    unsafe fn copy_clipboard_hglobal(fmt: u32) -> Option<Vec<u8>> {
+        // SAFETY: Caller holds `OpenClipboard`.
+        let h = unsafe { GetClipboardData(fmt) };
+        if h == 0 {
+            return None;
+        }
+        // SAFETY: `h` is a valid clipboard HGLOBAL until `CloseClipboard`.
+        let size = unsafe { GlobalSize(h) };
+        if size == 0 || size > MAX_WIN_CLIP_IMAGE_RAW_BYTES {
+            return None;
+        }
+        // SAFETY: `h` is locked for the duration of the copy and always unlocked.
+        let ptr = unsafe { GlobalLock(h) };
+        if ptr.is_null() {
+            return None;
+        }
+        let mut out = vec![0u8; size];
+        // SAFETY: `ptr` is readable for `size` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), size);
+            GlobalUnlock(h);
+        }
+        Some(out)
+    }
+
+    /// Requires an active `OpenClipboard` lock held by the caller.
+    unsafe fn single_hdrop_image_path() -> Option<std::path::PathBuf> {
+        // SAFETY: Caller holds `OpenClipboard`.
+        let h = unsafe { GetClipboardData(CF_HDROP) };
+        if h == 0 {
+            return None;
+        }
+        // SAFETY: Querying file count with `i_file = 0xFFFF_FFFF`.
+        let count = unsafe { DragQueryFileW(h, 0xFFFF_FFFF, std::ptr::null_mut(), 0) };
+        if count != 1 {
+            return None;
+        }
+        // SAFETY: Querying UTF-16 length of the single file path.
+        let len = unsafe { DragQueryFileW(h, 0, std::ptr::null_mut(), 0) };
+        if len == 0 || len > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        // SAFETY: `buf` has capacity `len + 1` UTF-16 code units.
+        let written = unsafe { DragQueryFileW(h, 0, buf.as_mut_ptr(), len + 1) };
+        if written == 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..written as usize]);
+        let path = std::path::PathBuf::from(&s);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())?;
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp") {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    fn decode_image_bytes(bytes: &[u8], repair_zero_alpha: bool) -> Option<(u32, u32, Vec<u8>)> {
+        let img = image::load_from_memory(bytes).ok()?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 || w > MAX_WIN_CLIP_IMAGE_DIM || h > MAX_WIN_CLIP_IMAGE_DIM {
+            return None;
+        }
+        let mut raw = rgba.into_raw();
+        if repair_zero_alpha {
+            super::fix_all_zero_alpha(&mut raw);
+        }
+        Some((w, h, raw))
+    }
+
+    /// Reads screenshot / image data from the Windows clipboard across `"PNG"`,
+    /// `CF_DIBV5`, `CF_DIB`, and single-image-file `CF_HDROP` formats (Issues #34/#35).
+    pub(super) fn read_clipboard_image() -> WinClipImageRead {
+        let png_fmt = fmt_png();
+        let has_png = is_available(png_fmt);
+        let has_dibv5 = is_available(CF_DIBV5);
+        let has_dib = is_available(CF_DIB);
+        let has_hdrop = is_available(CF_HDROP);
+        if !has_png && !has_dibv5 && !has_dib && !has_hdrop {
+            return WinClipImageRead::Empty;
+        }
+
+        // Copy raw bytes while holding the clipboard lock briefly, then decode outside the lock.
+        let (png_bytes, dib_bytes, hdrop_path) = {
+            // SAFETY: `OpenClipboard(0)` is paired with `ClipboardOpenGuard` drop.
+            if unsafe { OpenClipboard(0) } == 0 {
+                return WinClipImageRead::Retry;
+            }
+            let _guard = ClipboardOpenGuard;
+            // SAFETY: `_guard` holds an active `OpenClipboard` lock.
+            unsafe {
+                let png = if has_png {
+                    copy_clipboard_hglobal(png_fmt)
+                } else {
+                    None
+                };
+                let dib = if png.is_none() {
+                    let v5 = if has_dibv5 {
+                        copy_clipboard_hglobal(CF_DIBV5)
+                    } else {
+                        None
+                    };
+                    v5.or_else(|| {
+                        if has_dib {
+                            copy_clipboard_hglobal(CF_DIB)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                let hdrop = if png.is_none() && dib.is_none() && has_hdrop {
+                    single_hdrop_image_path()
+                } else {
+                    None
+                };
+                (png, dib, hdrop)
+            }
+        };
+
+        if let Some(bytes) = png_bytes {
+            if let Some((width, height, raw)) = decode_image_bytes(&bytes, false) {
+                return WinClipImageRead::Image { width, height, raw };
+            }
+            // PNG data existed but failed to decode; try CF_DIBV5 / CF_DIB / CF_HDROP fallback.
+            // SAFETY: `OpenClipboard(0)` is paired with `ClipboardOpenGuard` drop.
+            if (has_dibv5 || has_dib || has_hdrop) && unsafe { OpenClipboard(0) } != 0 {
+                let _guard = ClipboardOpenGuard;
+                // SAFETY: `_guard` holds an active `OpenClipboard` lock.
+                let (fb_dib, fb_hdrop) = unsafe {
+                    let v5 = if has_dibv5 {
+                        copy_clipboard_hglobal(CF_DIBV5)
+                    } else {
+                        None
+                    };
+                    let dib = v5.or_else(|| {
+                        if has_dib {
+                            copy_clipboard_hglobal(CF_DIB)
+                        } else {
+                            None
+                        }
+                    });
+                    let hdrop = if dib.is_none() && has_hdrop {
+                        single_hdrop_image_path()
+                    } else {
+                        None
+                    };
+                    (dib, hdrop)
+                };
+                drop(_guard);
+                if let Some(dib) = fb_dib
+                    && let Some(bmp) = super::wrap_dib_as_bmp(&dib)
+                    && let Some((width, height, raw)) = decode_image_bytes(&bmp, true)
+                {
+                    return WinClipImageRead::Image { width, height, raw };
+                }
+                if let Some(path) = fb_hdrop
+                    && let Ok(meta) = std::fs::metadata(&path)
+                    && meta.is_file()
+                    && meta.len() > 0
+                    && meta.len() <= MAX_WIN_CLIP_IMAGE_RAW_BYTES as u64
+                    && let Ok(bytes) = std::fs::read(&path)
+                    && let Some((width, height, raw)) = decode_image_bytes(&bytes, false)
+                {
+                    return WinClipImageRead::Image { width, height, raw };
+                }
+            }
+        }
+        if let Some(dib) = dib_bytes
+            && let Some(bmp) = super::wrap_dib_as_bmp(&dib)
+            && let Some((width, height, raw)) = decode_image_bytes(&bmp, true)
+        {
+            return WinClipImageRead::Image { width, height, raw };
+        }
+        if let Some(path) = hdrop_path
+            && let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() > 0
+            && meta.len() <= MAX_WIN_CLIP_IMAGE_RAW_BYTES as u64
+            && let Ok(bytes) = std::fs::read(&path)
+            && let Some((width, height, raw)) = decode_image_bytes(&bytes, false)
+        {
+            return WinClipImageRead::Image { width, height, raw };
+        }
+        WinClipImageRead::Empty
+    }
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -5678,6 +6578,39 @@ mod tests {
         assert_ne!(image_hash(64, 64, &a), image_hash(64, 64, &b));
         a[8192] = 0x99;
         assert_eq!(image_hash(64, 64, &a), image_hash(64, 64, &b));
+    }
+
+    #[test]
+    fn looks_like_single_image_path_matches_screenshot_temp_paths_only() {
+        assert!(looks_like_single_image_path(
+            r"C:\Users\alice\AppData\Local\Temp\PixPin_2026-12-27.png"
+        ));
+        assert!(looks_like_single_image_path(r#""D:\shot.JPG""#));
+        assert!(!looks_like_single_image_path("hello world"));
+        assert!(!looks_like_single_image_path(
+            "C:\\shot1.png\nC:\\shot2.png"
+        ));
+        assert!(!looks_like_single_image_path(r"C:\Users\alice\doc.txt"));
+    }
+
+    #[test]
+    fn wrap_dib_as_bmp_and_fix_zero_alpha_decode_32bpp_dib() {
+        // Minimal 2x2 32bpp BI_RGB top-down DIB with alpha=0 (typical Qt/GDI screenshot).
+        let mut dib = vec![0u8; 40 + 2 * 2 * 4];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        dib[4..8].copy_from_slice(&2i32.to_le_bytes()); // biWidth
+        dib[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // biHeight (top-down)
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
+        dib[16..20].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        for px in dib[40..].as_chunks_mut::<4>().0 {
+            *px = [0x10, 0x20, 0xF0, 0x00]; // BGRA with alpha=0
+        }
+        let bmp = wrap_dib_as_bmp(&dib).expect("wrap dib");
+        let mut rgba = image::load_from_memory(&bmp).unwrap().to_rgba8().into_raw();
+        fix_all_zero_alpha(&mut rgba);
+        assert_eq!(rgba.len(), 16);
+        assert_eq!(&rgba[0..4], &[0xF0, 0x20, 0x10, 0xFF]);
     }
 
     #[test]
@@ -6521,5 +7454,34 @@ mod tests {
         );
         assert!(lock_unpoisoned(&cb_peers2).get(&old_key).is_none());
         assert_eq!(lock_unpoisoned(&cb_peers2).remove(&new_key), Some(2));
+    }
+
+    #[test]
+    fn connect_options_advertises_gc_capable_even_when_high_speed_disabled_for_phones() {
+        let wlan = mi_core::transport::p2p_win::WlanAdapterInfo {
+            interface_name: "WLAN 3".into(),
+            mac_address: "9c:c7:d3:86:de:4a".into(),
+            connected_ssid: Some("HomeWiFi".into()),
+        };
+        // Phone + WLAN + high_speed_transfer=false: advertise gc_capable to prevent 36018,
+        // while keeping prefer_p2p_upgrade=false so LAN stays primary (BUG-1).
+        let phone_lan = build_lan_connect_options("MyPC".into(), false, false, Some(&wlan));
+        assert!(phone_lan.wifi_capabilities.is_some());
+        assert_eq!(
+            phone_lan.p2p_device_address.as_deref(),
+            Some("9c:c7:d3:86:de:4a")
+        );
+        assert!(!phone_lan.prefer_p2p_upgrade);
+
+        // Phone + WLAN + high_speed_transfer=true: both gc_capable and prefer_p2p_upgrade enabled.
+        let phone_p2p = build_lan_connect_options("MyPC".into(), false, true, Some(&wlan));
+        assert!(phone_p2p.wifi_capabilities.is_some());
+        assert!(phone_p2p.prefer_p2p_upgrade);
+
+        // PC peer + WLAN: never advertise P2P or gc_capable.
+        let pc_peer = build_lan_connect_options("MyPC".into(), true, true, Some(&wlan));
+        assert!(pc_peer.wifi_capabilities.is_none());
+        assert!(pc_peer.p2p_device_address.is_none());
+        assert!(!pc_peer.prefer_p2p_upgrade);
     }
 }

@@ -600,6 +600,11 @@ impl PhysicalActor {
                                             if self.secondary_ready && self.physical_active(1) {
                                                 self.error_tracker.reset(0);
                                                 self.retire_primary().await?;
+                                            } else if self.closing.is_none()
+                                                && self.has_pending_p2p_upgrade()
+                                            {
+                                                self.abandon_primary_for_pending_upgrade(&error)
+                                                    .await;
                                             } else {
                                                 return Err(error.context(
                                                     "too many consecutive malformed frames",
@@ -622,6 +627,12 @@ impl PhysicalActor {
                                 self.transport.kind()
                             );
                             self.retire_primary().await?;
+                            continue;
+                        }
+                        Err(error)
+                            if self.closing.is_none() && self.has_pending_p2p_upgrade() =>
+                        {
+                            self.abandon_primary_for_pending_upgrade(&error).await;
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -714,7 +725,8 @@ impl PhysicalActor {
                 }
                 ensure!(
                     self.transport.is_active()
-                        || self.secondary.as_ref().is_some_and(|link| link.is_active()),
+                        || self.secondary.as_ref().is_some_and(|link| link.is_active())
+                        || (self.closing.is_none() && self.has_pending_p2p_upgrade()),
                     "no available Physical link"
                 );
                 self.flush().await?;

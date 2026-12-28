@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "2.5.1",
+    [string]$Version = "2.6.0",
     [string]$DistRoot = "",
     [switch]$SkipBuild,
     [switch]$AllowStale
@@ -167,6 +167,13 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") "$pkgDir\LICENSE" -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") "$pkgDir\THIRD_PARTY_NOTICES.md" -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "CHANGELOG.md") "$pkgDir\CHANGELOG.md" -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") "$pkgDir\README.md" -Force
+# Guard against accidentally bundling any Xiaomi proprietary binaries into the host zip.
+$forbidden = @("MiScreenShare.exe", "libmirror.dll", "avcodec.dll", "avutil.dll", "DuiLib.dll", "MiDropTransfer.dll", "SDL2.dll")
+foreach ($bad in $forbidden) {
+    if (Get-ChildItem -LiteralPath $pkgDir -Recurse -Filter $bad -ErrorAction SilentlyContinue) {
+        throw "SECURITY VIOLATION: Forbidden official binary '$bad' found in host package"
+    }
+}
 Assert-NoReparsePointInTree -Path $winDist
 foreach ($rel in $requiredWinDistFiles) {
     $src = Join-Path $winDist $rel

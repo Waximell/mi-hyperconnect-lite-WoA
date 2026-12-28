@@ -24,7 +24,7 @@
   <img alt="Peak Speed 50-60 MB/s" src="https://img.shields.io/badge/Peak%20Speed-50--60%20MB%2Fs-F59E0B">
   <img alt="Daemon RAM 22.2MB (v2.2.2)" src="https://img.shields.io/badge/RAM-~22.2%20MB%20(Private%20~3.8%20MB)-16A34A">
   <img alt="No Official Binaries or OpenSSL" src="https://img.shields.io/badge/Binaries-Zero%20Official%20%7C%20No%20OpenSSL-2563EB">
-  <img alt="Release v2.5.1" src="https://img.shields.io/badge/Release-v2.5.1-6366F1">
+  <img alt="Release v2.6.0" src="https://img.shields.io/badge/Release-v2.6.0-6366F1">
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-0EA5E9">
 </p>
 
@@ -80,6 +80,7 @@
 
 ## 核心亮点
 
+- **模块化可选扩展与「妙享桌面」独立模块（`v2.6.0` 新增，Windows x64）**：主程序保持轻量免安装、零官方二进制；可选模块已独立拆分至 [**Aurum807/mi-hyperconnect-modules**](https://github.com/Aurum807/mi-hyperconnect-modules) 仓库，与主程序完全隔离。在「功能与设置 → 扩展中心」中内置模块下载链接，支持 **GitHub 直连 / 国内加速镜像（`gh-proxy.com`）** 按需下载安装 `mi-mirror` 可选模块（含离线本地 `.zip` 安装、版本兼容检查、更新检查、一键回退与卸载）。模块不包含任何小米官方二进制文件，安装后通过内置 `mi-mirror-extract.exe` 自动复用已有组件或本机安装包，缺失时从小米官网下载后提取并校验数字签名与 SHA-256（绝不运行官方安装包）。未安装模块时首页隐藏妙享桌面入口，安装就绪后自动出现「妙享桌面」二级设备选择菜单。
 - **Windows 原生蓝牙（BLE）靠近发现与非局域网 PC→手机直连（`v2.5.0` 新增）**：电脑与手机不在同一局域网时，可通过 Windows 原生 WinRT BLE 发现附近同账号小米手机，并自动完成 GATT 握手拉起 Wi-Fi Direct 直连发送文件（受 Windows WinRT 标准接口限制，非局域网「手机主动发电脑」暂不支持；处于同一局域网或开启热点时支持完整双向高速互传）。
 - **应用内一键配置 Windows 防火墙（零脚本防杀软误报，`v2.5.0` 新增）**：在「功能与设置」新增 **「Windows 防火墙入站放行 → 一键配置」**，采用 100% 原生 Windows COM API（`INetFwPolicy2` / `INetFwRule`）+ 自提权，零 PowerShell/CMD 派生，兼容卡巴斯基等安全软件不误报，一键放行局域网 / 热点 / Wi-Fi 直连本地子网入站规则。
 - **小米云端设备名同步、退出自动解绑与剪贴板定向同步**：启动/登录/改名时同步自定义名称与蓝牙 MAC 至小米云端，退出账号时先尝试云端解绑本机设备以减少手机端残留旧电脑图标；支持**剪贴板按设备白名单定向同步**与**实验性局域网 PC 传 PC 开关**（默认关闭）；Windows 10 自动开启原生标题栏并优化混合 DPI 多屏坐标与窗口高度。
@@ -113,7 +114,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | `v2.2.0` Rust 后台 (`--daemon`) | 10.0 MB | 20.18 MB | 2.67 MB | 3.54 MB | 0.00% | 仅系统 DLL |
 | **`v2.2.2` Rust 后台 (`--daemon`)** | **10.23 MB** | **22.20 MB** | **3.75 MB** | **4.79 MB** | **0.31%** | **仅系统 DLL** |
 
-> 性能口径说明：上表 Rust 后台内存数据为 **关闭设置窗口后纯 `--daemon` 空闲监听状态**（未连接活跃传输）采样 10 秒所得；已连接与传输中峰值内存未单独做自动化采样；当前版本 `v2.5.1` 含后续 BLE、安全与可靠性加固，尚未单独复测内存基线。实测传输峰值速度 **`50–60 MB/s`**（Wi-Fi Direct 5 GHz SoftAP / 局域网 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
+> 性能口径说明：上表 Rust 后台内存数据为 **关闭设置窗口后纯 `--daemon` 空闲监听状态**（未连接活跃传输）采样 10 秒所得；已连接与传输中峰值内存未单独做自动化采样；当前版本 `v2.6.0` 含后续模块化、BLE、安全与可靠性加固，尚未单独复测内存基线。实测传输峰值速度 **`50–60 MB/s`**（Wi-Fi Direct 5 GHz SoftAP / 局域网 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
 
 ### 平台功能矩阵
 
@@ -200,7 +201,11 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 - **平板/手机 → 电脑发文件失败并提示 `36018`**：默认关闭「高速传输（Wi-Fi 直连）」以优先走局域网；若手机端强制要求 P2P 升级并返回 `36018`，请在「功能与设置」中**开启「高速传输（Wi-Fi 直连）」**以声明 `WifiCapabilities` 并通过原生 Windows `wlanapi.dll` 临时接入手机 5 GHz SoftAP（传完自动恢复原 Wi-Fi）。请同时确保电脑 **Wi-Fi 无线开关保持开启**（无需断开有线网），且已停用/卸载原版 `micont_service` / `MiPcContinuityService`。
 - **连接超时 / 无法发现设备**：确认电脑与手机/平板同一局域网、无 AP 隔离、电脑网络为「专用网络」；`v2.2.x` 已在 Windows 上通过 `IP_UNICAST_IF` 自动绕过代理/TUN 走物理网卡直连，如路由器或软件防火墙仍拦截组播，可在 Clash/Mihomo 等代理中同时开启 **绕过局域网（`192.168.0.0/16`）**。
 - **Windows SmartScreen 提示「已保护你的电脑」**：个人开源项目暂未购买商业代码签名证书，核对 `SHA256SUMS.txt` 后右键解除锁定或点击「更多信息 → 仍要运行」即可。
-- **诊断日志位置**：`%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\data\logs\` 下按进程角色分别写入 `daemon.log`、`ui.log` 与 `cli.log`（单个文件超过 5 MB 自动轮转至 `.log.1`，避免多进程竞争同一句柄）。
+- **诊断日志位置**：`%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\data\logs\` 下按进程角色分别写入 `daemon.log`、`ui.log` 与 `cli.log`（启用可选 `mi-mirror` 模块后另写 `mi-mirror.log`；超过限制自动轮转至 `.log.1`）。
+- **妙享桌面可选模块常见问题**：
+  - 旧版显示「待提取依赖」时，更新主程序后在「扩展中心」点击「一键安装并启用」。
+  - 提示「官方安装包签名校验失败」或「SHA-256 不一致」：请确认使用小米官方渠道下载的未篡改安装包；若官方发布新版本导致哈希变更，可在命令行使用 `mi-mirror-extract.exe --allow-signed-newer --source <安装包>`（仍严格校验小米官方数字签名）。
+  - 卸载妙享桌面模块：在「扩展中心 → 卸载」即可一键移除（可勾选同时清理已提取的官方运行依赖），不影响局域网文件互传与剪贴板功能。
 
 ---
 
@@ -213,3 +218,9 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 ## License
 
 [MIT](LICENSE)
+
+## Windows 扩展安装与本机设置
+
+在「功能与设置」展开「设备与扩展」。进入「本机与存储」可修改设备名和文件接收目录。进入「扩展中心」可管理妙享桌面。首次安装优先校验并使用内置包，缺失或校验失败时按所选来源优先尝试下载，失败后尝试另一来源。妙享桌面会自动查找本机组件与安装包，必要时从小米官网下载约 408 MB，校验完成后自动启用。
+
+Windows x64 主程序已内置经 SHA-256 校验的妙享扩展 ZIP，无需单独复制 module-cache。小米官方运行组件不包含在主程序中。

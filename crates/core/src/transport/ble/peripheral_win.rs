@@ -917,8 +917,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "live hardware BLE peripheral smoke test; run manually on Windows"]
     async fn ble_peripheral_start_smoke() {
-        let (srv, _rx) =
-            WinBlePeripheral::start("1234567890", "今川金PC", 4).expect("WinBlePeripheral::start");
+        let (srv, _rx) = WinBlePeripheral::start("1234567890", "示例电脑PC", 4)
+            .expect("WinBlePeripheral::start");
         std::thread::sleep(Duration::from_secs(3));
         println!(
             "gatt_adv_status={:?} pub_status={:?}",
@@ -999,7 +999,7 @@ mod tests {
                     4,
                     0xFEF4_9D89,
                     "1234567890",
-                    "LITMOON的天",
+                    "DemoPC示例",
                     24,
                 );
                 let buf = write_ibuffer(&payload).expect("sd_buf");
@@ -1010,7 +1010,7 @@ mod tests {
             let pub_handle = with_pub.map(|ext| {
                 let adv = build_fcc0_advertisement(
                     "1234567890",
-                    "LITMOON的天",
+                    "DemoPC示例",
                     4,
                     if ext { 25 } else { 24 },
                 )

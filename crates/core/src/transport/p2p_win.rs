@@ -8,11 +8,41 @@
 //! removes the profile + restores the previous WLAN SSID once the direct link ends.
 
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 static P2P_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static P2P_LAST_BUSY_END: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+/// Post-restore grace window covering Windows Wi-Fi re-association & DHCP renewal
+/// after `P2pBusyGuard` drops so `NetworkChanged` does not reset discovery (BUG-2).
+const P2P_RESTORE_GRACE: Duration = Duration::from_secs(6);
+/// Per-session cooldown after a failed P2P SoftAP join to prevent repeated Wi-Fi disconnects (BUG-2).
+#[cfg(any(target_os = "windows", test))]
+const P2P_SESSION_FAILURE_COOLDOWN: Duration = Duration::from_secs(90);
+
+fn p2p_last_busy_end() -> &'static Mutex<Option<Instant>> {
+    P2P_LAST_BUSY_END.get_or_init(|| Mutex::new(None))
+}
+
+fn is_p2p_busy_at(active: usize, last_end: Option<Instant>, now: Instant, grace: Duration) -> bool {
+    if active > 0 {
+        return true;
+    }
+    last_end.is_some_and(|ended| now.saturating_duration_since(ended) < grace)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_in_p2p_failure_cooldown(
+    last_failed: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    last_failed.is_some_and(|failed| now.saturating_duration_since(failed) < cooldown)
+}
 #[cfg(target_os = "windows")]
 static JOIN_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -40,10 +70,15 @@ fn should_exit_p2p_watch(
     *observed_direct || elapsed >= grace
 }
 
-/// Returns `true` while an inbound P2P SoftAP join, active direct transfer, or
-/// WLAN profile restore is in progress so network-change handlers do not tear down sessions.
+/// Returns `true` while an inbound P2P SoftAP join, active direct transfer,
+/// WLAN profile restore, or the short post-restore DHCP settling grace window is active
+/// so network-change handlers do not tear down sessions or reset discovery (BUG-2).
 pub fn is_p2p_busy() -> bool {
-    P2P_ACTIVE_COUNT.load(Ordering::Acquire) > 0
+    let active = P2P_ACTIVE_COUNT.load(Ordering::Acquire);
+    let last_end = *p2p_last_busy_end()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    is_p2p_busy_at(active, last_end, Instant::now(), P2P_RESTORE_GRACE)
 }
 
 #[cfg(target_os = "windows")]
@@ -60,7 +95,11 @@ impl P2pBusyGuard {
 #[cfg(target_os = "windows")]
 impl Drop for P2pBusyGuard {
     fn drop(&mut self) {
-        P2P_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        if P2P_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *p2p_last_busy_end()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
     }
 }
 
@@ -2360,6 +2399,7 @@ mod imp {
         let mut events = session.events();
         let mut failed_fulls = std::collections::HashSet::<u32>::new();
         let mut pending_offers = std::collections::VecDeque::<(u32, Vec<u8>)>::new();
+        let mut last_p2p_failure: Option<Instant> = None;
         tokio::spawn(async move {
             loop {
                 let (full, frame) = if let Some(queued) = pending_offers.pop_front() {
@@ -2454,6 +2494,21 @@ mod imp {
                             let _ = session.cancel_link_upgrade(full).await;
                             continue;
                         }
+                        if is_lan
+                            && super::is_in_p2p_failure_cooldown(
+                                last_p2p_failure,
+                                Instant::now(),
+                                super::P2P_SESSION_FAILURE_COOLDOWN,
+                            )
+                        {
+                            tracing::info!(
+                                "[p2p] session={} skipping inbound P2P offer full={full} during {}s failure cooldown (staying on LAN)",
+                                session.log_id(),
+                                super::P2P_SESSION_FAILURE_COOLDOWN.as_secs()
+                            );
+                            let _ = session.cancel_link_upgrade(full).await;
+                            continue;
+                        }
                         if let Err(err) = handle_offer(
                             &session,
                             full,
@@ -2465,6 +2520,7 @@ mod imp {
                         )
                         .await
                         {
+                            last_p2p_failure = Some(Instant::now());
                             tracing::warn!(
                                 "[p2p] session={} inbound P2P upgrade failed full={full}: {err:#}",
                                 session.log_id()
@@ -2531,6 +2587,45 @@ pub const DEFAULT_P2P_JOIN_TIMEOUT: Duration = Duration::from_secs(14);
 mod watch_tests {
     use super::*;
     use crate::session::LinkKind;
+
+    #[test]
+    fn p2p_busy_grace_covers_post_restore_dhcp_window() {
+        let now = Instant::now();
+        assert!(is_p2p_busy_at(1, None, now, P2P_RESTORE_GRACE));
+        assert!(!is_p2p_busy_at(0, None, now, P2P_RESTORE_GRACE));
+        assert!(is_p2p_busy_at(
+            0,
+            Some(now),
+            now + Duration::from_secs(3),
+            P2P_RESTORE_GRACE
+        ));
+        assert!(!is_p2p_busy_at(
+            0,
+            Some(now),
+            now + P2P_RESTORE_GRACE,
+            P2P_RESTORE_GRACE
+        ));
+    }
+
+    #[test]
+    fn p2p_session_failure_cooldown_blocks_rapid_retries() {
+        let now = Instant::now();
+        assert!(!is_in_p2p_failure_cooldown(
+            None,
+            now,
+            P2P_SESSION_FAILURE_COOLDOWN
+        ));
+        assert!(is_in_p2p_failure_cooldown(
+            Some(now),
+            now + Duration::from_secs(30),
+            P2P_SESSION_FAILURE_COOLDOWN
+        ));
+        assert!(!is_in_p2p_failure_cooldown(
+            Some(now),
+            now + P2P_SESSION_FAILURE_COOLDOWN,
+            P2P_SESSION_FAILURE_COOLDOWN
+        ));
+    }
 
     #[test]
     fn p2p_watch_grace_exits_on_cancel_before_first_poll_and_after_direct_drop() {
@@ -2662,13 +2757,13 @@ There is 1 interface on the system:
     名称                   : WLAN
     物理地址               : 9c:c7:d3:86:de:4a
     状态                   : 已连接
-    SSID                   : 今川金
+    SSID                   : 示例WiFi
     硬件                   : 开
     软件                   : 开
 ";
         let info = parse_wlan_interfaces(sample).unwrap();
         assert_eq!(info.interface_name, "WLAN");
-        assert_eq!(info.connected_ssid.as_deref(), Some("今川金"));
+        assert_eq!(info.connected_ssid.as_deref(), Some("示例WiFi"));
     }
 
     #[test]

@@ -22,6 +22,16 @@ pub enum UpdateSource {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum MirrorBackend {
+    /// Built-in native Win32 + Media Foundation / D3D11 mirror window (default).
+    #[default]
+    Builtin,
+    /// Isolated external `mi-mirror` plugin process installed via Module Selector.
+    Plugin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ClipboardSyncMode {
     /// Sync clipboard with all connected devices (default).
     #[default]
@@ -79,6 +89,10 @@ pub struct AppConfig {
     /// Experimental LAN PC-to-PC transfer toggle (default `false` for zero impact
     /// on existing phone↔PC transfers when disabled).
     pub lan_pc_transfer_enabled: bool,
+    /// Experimental Mirror rendering backend (`builtin` vs isolated `plugin`).
+    pub mirror_backend: MirrorBackend,
+    /// Prefer RTSP TCP interleaved transport for Mirror (default `false`: UDP first with TCP fallback).
+    pub mirror_prefer_tcp: bool,
     pub auto_accept_incoming: bool,
     pub show_transfer_popup: bool,
     pub show_clipboard_popup: bool,
@@ -162,6 +176,8 @@ impl Default for AppConfig {
             clipboard_sync_mode: ClipboardSyncMode::All,
             clipboard_target_peers: Vec::new(),
             lan_pc_transfer_enabled: false,
+            mirror_backend: MirrorBackend::Builtin,
+            mirror_prefer_tcp: false,
             auto_accept_incoming: false,
             show_transfer_popup: true,
             show_clipboard_popup: true,

@@ -1,5 +1,33 @@
 # Changelog
 
+## v2.6.0 (2026-12-28)
+
+**模块化发布架构升级 · 可选独立妙享桌面模块（`mi-mirror-v1.0.0`）· 应用内模块下载与管理页（GitHub 直连 / 国内镜像）· 本地官方依赖提取与数字签名校验工具（`mi-mirror-extract.exe`）· 整合近期 GitHub Issues 修复（`#36`、`#20`、`#22/#26`、`#34/#35`）**
+
+### 模块化架构与妙享桌面可选模块
+- **主程序零侵入轻量化（`Cargo.toml`、`crates/app/Cargo.toml`、`crates/app/src/main.rs`）**：
+  - 移除宿主内嵌视频解码/渲染依赖（`Direct3D11` / `DXGI` / `MediaFoundation` / `Media::Audio` / `mirror_win.rs`），主程序保持免安装、解压即用、零官方二进制。
+  - 未安装 `mi-mirror` 模块时首页完全隐藏「妙享桌面」入口，后台零 `accept_channel(CAST)` 监听与额外资源占用；安装并校验依赖后自动在首页显示「妙享桌面」二级设备选择菜单（无需手动创建 `.flag` 文件或修改环境变量）。
+- **独立插件与本机 IPC 隔离（宿主 `crates/app/src/mirror_adapter.rs` + 独立仓库 `Aurum807/mi-hyperconnect-modules` 中的 `modules/mi-mirror/src/Bridge.cs`、`Nav.cs`）**：
+  - 采用双向 HMAC-SHA256 认证的 `mirror-ipc-v1` 本机回环协议与 Windows Job Object（`KILL_ON_JOB_CLOSE`），插件异常退出不影响主程序，且无残留 `mi-mirror.exe` / `MiScreenShare.exe`。
+  - 修复独立读取线程监听 `disconnected` 与动态 `screen_update` 旋转/缩放推送、命名管道 `ERROR_MORE_DATA` 分片重组、高频空转悬停事件过滤与 `WriteFile` 短重试、多显示器混合 DPI `MonitorFromRect` 工作区与顶部栏双点命中同步。
+- **独立官方依赖本地提取器（独立仓库 `Aurum807/mi-hyperconnect-modules` 中的 `modules/mi-mirror/extractor/`、`mi-mirror-extract.exe`）**：
+  - 基于纯 Rust `sevenz-rust2`（Apache-2.0）零拷贝 `OffsetReader` 解析小米官方安装包嵌入的 7z 载荷，**绝不执行官方安装程序**，逐一校验全部 15 个组件的 Authenticode 数字签名（`北京小米智能科技有限公司`）、PE `FileVersion` 与 SHA-256，支持 `--verify-only`、`--allow-signed-newer`、`--json`。
+- **设置中心分组折叠重构与「扩展中心」一键安装（`crates/core/src/modules.rs`、`crates/core/src/mirror_setup.rs`、`crates/app/src/ui.rs`）**：
+  - 设置中心重构为分组折叠布局（「设备与扩展 → 本机与存储 / 扩展中心」、「文件传输」、「剪贴板」、「启动与系统」），将设备名与接收目录收拢至「本机与存储」二级页，界面更清爽。
+  - 「扩展中心」内置 `mi-mirror` 模块独立仓库（`Aurum807/mi-hyperconnect-modules`）GitHub Releases 下载地址与固定 SHA-256，支持 **「一键安装 / 一键安装并启用」**：优先校验并复用内置模块包，缺失时自动在 **GitHub 直连 / 国内加速镜像（`gh-proxy.com`）** 主备源间切换下载；继续支持进度条与取消下载、离线本地 `.zip` 安装、检查更新（强制从 GitHub 直连获取 `SHA256SUMS`）、一键回退上一版本及卸载（可选一并清理已提取官方依赖）。
+  - 妙享桌面安装完成后自动检索本机已有组件与安装包，缺失时从小米官网安全下载（固定字节数与 SHA-256，绝不执行安装包）并离线提取校验签名/版本后自动清理临时文件。
+  - 支持 `module-manifest.json`（接口版本、宿主最低/最高版本范围、文件完整性校验）；模块源码、提取器与 CI/Release 工作流已独立拆分至 `Aurum807/mi-hyperconnect-modules`（`mi-mirror-v1.0.0`），与主仓库完全隔离。
+
+### 整合已验证的核心修复
+- **Issue `#36`（`crates/app/src/firewall.rs`）**：修复 `INetFwRules::_NewEnum` 返回 `VT_DISPATCH` 时 `IUnknown::try_from` 静默跳过规则的问题（改用 `IDispatch` 提取并展开 `%ENV%` 路径）。
+- **Issue `#20`（`crates/core/src/session/actor/data.rs`）**：修复部分澎湃机型在认证完成后发送明文 `PeerPortRequest` 且 `full` 字段填入对端非零 ID 时被误拒的问题。
+- **Issue `#22/#26`（`crates/core/src/session/actor.rs`、`physical.rs`）**：修复单 Wi-Fi 笔记本切换手机 SoftAP 时旧 LAN 套接字触发 `os error 10049` 导致整条会话提前断开的问题。
+- **Issue `#34/#35`（`crates/app/src/daemon.rs`）**：增强 Windows 剪贴板图片读取，支持注册格式 `"PNG"`、32bpp `CF_DIB`/`CF_DIBV5`（全零 alpha 修复及解码失败回退）和单图 `CF_HDROP`（兼容 PixPin/Snipaste 等截图工具）。
+- **其余可靠性加固**：`BUG-1`（`36018` 回退）、`BUG-2`（P2P 宽限期与冷却）、`BUG-3`（mDNS 接口防抖）、`R2-L01`（`net_bypass` 缓冲扩容重试）、退出账号前 `WithdrawForLogout` 服务撤回。
+
+---
+
 ## v2.5.1 (2026-12-26)
 
 **互传加速与建连优化（定向 SSID 扫描 / ACM 快速回退 / 有线 PC 15s P2P 复用 / 并行 MiExpress 通道与 4 MiB TCP 缓冲）· 纯 Rust Windows 经典蓝牙 RFCOMM 入站通道 · 防火墙/剪贴板/会话/DPI 深度审查闭环修复**
@@ -353,7 +381,7 @@
     - 在 `discovery.rs` 排除临时 `192.168.49.0/24` P2P 子网，防止 mDNS 绑定或重复发现同一台手机产生冗余会话；
     - **双网卡与单 Wi-Fi 稳态保护**：双网卡电脑优先将主 LAN 会话绑定至非 WLAN 有线网卡，并在 `p2p_win` 执行 SoftAP 切换、直连传输及恢复原 Wi-Fi 期间（`is_p2p_busy()` / `LinkKind::Direct`）拦截 `NetworkChanged` 对活跃会话与接收任务的误取消；
     - **缩短 P2P 建连前等待**：并行读取原 SSID 与写入/导入临时配置，DHCP 轮询间隔由 `160 ms` 降至 `40 ms`；未命中热点时 `350 ms` 快速重试（已发起关联后 `2.5 s` 再重试，避免打断握手）。
-  - **实机验证（`Xiaomi 17 Pro` → 电脑）**：12.24 MB 文件经 8 通道 MiExpress TCP **`292 ms` 完成（约 `40 MB/s`）**，传完 3 秒自动恢复原 Wi-Fi `今川金`。
+  - **实机验证（手机 → 电脑）**：12.24 MB 文件经 8 通道 MiExpress TCP **`292 ms` 完成（约 `40 MB/s`）**，传完 3 秒自动恢复原 Wi-Fi。
 
 ### 界面与排版优化
 - **统一优先加载 `MiSans` 字体**：主界面与原生悬浮窗优先加载系统 `MiSans-Regular.otf`（缺省自动回退 `Microsoft YaHei UI` / `NotoSansCJK`）。

@@ -1022,6 +1022,53 @@ impl WatcherLimiter {
     }
 }
 
+/// Debounce windows for `MdnsWatcher::sync_interfaces` so transient NIC flaps
+/// (`[IP] -> [] -> [IP]` during Wi-Fi power-save/roaming or proxy toggles) do not
+/// trigger redundant `stop_all()` + `NetworkChanged` storms (BUG-3).
+const EMPTY_INTERFACE_DEBOUNCE: Duration = Duration::from_secs(2);
+const INTERFACE_CHANGE_DEBOUNCE: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct InterfaceDebounce {
+    pending: Option<(Vec<Ipv4Addr>, std::time::Instant)>,
+}
+
+impl InterfaceDebounce {
+    fn evaluate(
+        &mut self,
+        current: &[Ipv4Addr],
+        next: &[Ipv4Addr],
+        now: std::time::Instant,
+        force: bool,
+        needs_rebind: bool,
+    ) -> bool {
+        if force || needs_rebind {
+            self.pending = None;
+            return true;
+        }
+        if next == current {
+            self.pending = None;
+            return false;
+        }
+        let threshold = if next.is_empty() {
+            EMPTY_INTERFACE_DEBOUNCE
+        } else {
+            INTERFACE_CHANGE_DEBOUNCE
+        };
+        if let Some((ref pending_ips, since)) = self.pending
+            && pending_ips.as_slice() == next
+        {
+            if now.saturating_duration_since(since) >= threshold {
+                self.pending = None;
+                return true;
+            }
+            return false;
+        }
+        self.pending = Some((next.to_vec(), now));
+        false
+    }
+}
+
 /// Persistent single-daemon mDNS watcher eliminating periodic daemon create/destroy churn.
 /// Automatically rebinds when local IPv4 interfaces change (e.g. Wi-Fi switch / wake),
 /// optionally advertises this PC on `_lyra-mdns._udp.local.`, and sends RFC 6762
@@ -1039,6 +1086,7 @@ pub struct MdnsWatcher {
     net_relay_task: Option<tokio::task::JoinHandle<()>>,
     limiter: std::sync::Arc<std::sync::Mutex<WatcherLimiter>>,
     needs_rebind: bool,
+    iface_debounce: InterfaceDebounce,
 }
 
 impl MdnsWatcher {
@@ -1071,6 +1119,7 @@ impl MdnsWatcher {
             net_relay_task: Some(net_relay_task),
             limiter: std::sync::Arc::new(std::sync::Mutex::new(WatcherLimiter::new())),
             needs_rebind: false,
+            iface_debounce: InterfaceDebounce::default(),
         };
         watcher.sync_interfaces(true);
         (watcher, rx)
@@ -1240,7 +1289,13 @@ impl MdnsWatcher {
             .collect();
         next_ips.sort();
         next_ips.dedup();
-        if !force && !self.needs_rebind && next_ips == self.local_ips {
+        if !self.iface_debounce.evaluate(
+            &self.local_ips,
+            &next_ips,
+            std::time::Instant::now(),
+            force,
+            self.needs_rebind,
+        ) {
             return false;
         }
         let changed = next_ips != self.local_ips;
@@ -2206,5 +2261,35 @@ mod tests {
         crate::common::lock_or_recover(&ACTIVE_SELF_FULLNAMES, "discovery.active_self_fullnames")
             .remove(&lower);
         assert!(rejected.is_none());
+    }
+
+    #[test]
+    fn interface_debounce_absorbs_transient_flap_and_commits_stable_change() {
+        let mut deb = InterfaceDebounce::default();
+        let ip_a = vec![Ipv4Addr::new(192, 168, 1, 10)];
+        let ip_b = vec![Ipv4Addr::new(192, 168, 1, 20)];
+        let empty: Vec<Ipv4Addr> = Vec::new();
+        let t0 = std::time::Instant::now();
+
+        // Transient 200ms flap: [IP_A] -> [] -> [IP_A] must NOT trigger rebuild.
+        assert!(!deb.evaluate(&ip_a, &empty, t0, false, false));
+        assert!(!deb.evaluate(&ip_a, &empty, t0 + Duration::from_millis(200), false, false));
+        assert!(!deb.evaluate(&ip_a, &ip_a, t0 + Duration::from_millis(250), false, false));
+
+        // Stable IP change: [IP_A] -> [IP_B] triggers once after INTERFACE_CHANGE_DEBOUNCE (1s).
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(!deb.evaluate(&ip_a, &ip_b, t1, false, false));
+        assert!(!deb.evaluate(&ip_a, &ip_b, t1 + Duration::from_millis(500), false, false));
+        assert!(deb.evaluate(&ip_a, &ip_b, t1 + INTERFACE_CHANGE_DEBOUNCE, false, false));
+
+        // Stable drop to empty: requires EMPTY_INTERFACE_DEBOUNCE (2s).
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(!deb.evaluate(&ip_b, &empty, t2, false, false));
+        assert!(!deb.evaluate(&ip_b, &empty, t2 + Duration::from_secs(1), false, false));
+        assert!(deb.evaluate(&ip_b, &empty, t2 + EMPTY_INTERFACE_DEBOUNCE, false, false));
+
+        // Force/rebind bypasses debounce immediately.
+        assert!(deb.evaluate(&ip_b, &empty, t2, true, false));
+        assert!(deb.evaluate(&ip_b, &ip_b, t2, false, true));
     }
 }

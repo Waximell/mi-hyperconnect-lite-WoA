@@ -92,6 +92,11 @@ impl PhysicalActor {
                 self.connections.insert(full, connection);
                 result?;
             }
+            Command::WithdrawForLogout(reply) => {
+                let device = logout_snapshot(&self.own_device);
+                self.replace_own_device(device);
+                let _ = reply.send(self.sync_own_services());
+            }
             Command::Close(reply) => self.begin_close(reply).await?,
         }
         Ok(())
@@ -371,14 +376,7 @@ impl PhysicalActor {
                 .push(device_service(app, name, data.to_vec()));
         }
         self.replace_own_device(device);
-        let connection = self
-            .connections
-            .get(&self.network_full)
-            .context("Networking is closed")?;
-        let sync = encode_networking_sync(1, &self.own_device);
-        let physical = connection.physical;
-        let packet = network_transport(connection, 0, &sync)?;
-        self.queue_on(physical, &packet)?;
+        self.sync_own_services()?;
         self.phase(&format!(
             "Networking: {} service {app}:{name} state_version={}",
             if data.is_some() {
@@ -388,6 +386,18 @@ impl PhysicalActor {
             },
             self.service_version
         ));
+        Ok(())
+    }
+
+    fn sync_own_services(&mut self) -> Result<()> {
+        let connection = self
+            .connections
+            .get(&self.network_full)
+            .context("Networking is closed")?;
+        let sync = encode_networking_sync(1, &self.own_device);
+        let physical = connection.physical;
+        let packet = network_transport(connection, 0, &sync)?;
+        self.queue_on(physical, &packet)?;
         Ok(())
     }
 
@@ -489,4 +499,36 @@ fn close_frame(c: &super::LogicalConnection) -> Vec<u8> {
         }),
     }
     .encode()
+}
+
+fn logout_snapshot(
+    device: &crate::protocol::messages::device::NetworkDevice,
+) -> crate::protocol::messages::device::NetworkDevice {
+    let mut snapshot = device.clone();
+    snapshot.services.clear();
+    snapshot
+}
+
+#[cfg(test)]
+#[test]
+fn logout_snapshot_withdraws_services_without_erasing_identity() {
+    use crate::protocol::messages::device::{NetworkDevice, NetworkingMessage};
+    let original = NetworkDevice {
+        full_id: Some(b"local-test".to_vec()),
+        services: vec![
+            device_service("pcmanager", "miLyraShare", vec![]),
+            device_service("com.xiaomi.mirror", "cast", vec![1]),
+        ],
+        ..Default::default()
+    };
+    let mut copy = logout_snapshot(&original);
+    copy.service_version = Some(22);
+    let msg = NetworkingMessage::decode(&encode_networking_sync(1, &copy)).unwrap();
+    let NetworkingMessage::Sync { device, .. } = msg else {
+        panic!("unexpected message")
+    };
+    assert!(device.services.is_empty());
+    assert_eq!(device.full_id, original.full_id);
+    assert_eq!(device.service_version, Some(22));
+    assert_eq!(original.services.len(), 2);
 }

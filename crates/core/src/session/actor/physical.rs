@@ -10,10 +10,45 @@ use anyhow::Context;
 use std::{io, sync::atomic::Ordering};
 
 impl PhysicalActor {
+    /// Returns `true` while a Wi-Fi Direct / secondary physical link upgrade is
+    /// actively in flight (either joining the phone SoftAP or completing secondary
+    /// `PhysicalSync`/`Introduction`). Bounded by `UpgradeState::Client` and
+    /// `PendingPhysical` deadlines so the actor can never linger indefinitely.
+    pub(super) fn has_pending_p2p_upgrade(&self) -> bool {
+        self.upgrade.is_some()
+            || self
+                .connections
+                .values()
+                .any(|connection| connection.upgrade.is_client())
+    }
+
+    /// Close and replace a dead primary LAN transport (e.g. Windows `os error 10049`
+    /// when a single-Wi-Fi laptop leaves its home WLAN to join the phone's SoftAP)
+    /// without killing the session or dropping the upgrading MiShare logical (Issues #22/#26).
+    pub(super) async fn abandon_primary_for_pending_upgrade(&mut self, error: &anyhow::Error) {
+        let old = std::mem::replace(&mut self.transport, Box::new(ClosedLink));
+        let old_kind = old.kind();
+        if let Err(close_err) = old.close().await {
+            tracing::debug!(
+                target: "session",
+                "[session] session={} primary {old_kind} close failed during P2P migration (ignoring): {close_err:#}",
+                self.session.log_id()
+            );
+        }
+        self.physical_ready = false;
+        self.error_tracker.reset(0);
+        tracing::warn!(
+            target: "session",
+            "[session] session={} primary {old_kind} link dropped during pending P2P upgrade ({error:#}); keeping session alive until secondary attaches or deadline expires",
+            self.session.log_id()
+        );
+    }
+
     pub(super) async fn flush(&mut self) -> Result<()> {
         if let Err(error) = self.transport.flush().await {
             // Match `receive/physical.rs`: retire primary onto an active
-            // secondary even during pending upgrade attachment (N-01).
+            // secondary even during pending upgrade attachment (N-01), or
+            // abandon the dead primary while single-Wi-Fi P2P join is in flight (Issues #22/#26).
             if (self.secondary_ready || self.upgrade.is_some()) && self.physical_active(1) {
                 tracing::warn!(
                     target: "session",
@@ -22,6 +57,8 @@ impl PhysicalActor {
                     self.transport.kind()
                 );
                 self.retire_primary().await?;
+            } else if self.closing.is_none() && self.has_pending_p2p_upgrade() {
+                self.abandon_primary_for_pending_upgrade(&error).await;
             } else {
                 return Err(error);
             }

@@ -4,6 +4,7 @@ pub mod common;
 pub mod config;
 pub mod features;
 pub mod identity;
+pub mod modules;
 pub mod paths;
 pub mod proximity;
 pub mod session;
@@ -12,8 +13,8 @@ pub mod updater;
 
 pub const DEFAULT_DEVICE_NAME: &str = "MiHyperConnect";
 pub use common::{Error, Result};
-pub use config::{AppConfig, ClipboardSyncMode, UpdateSource};
-pub use features::{clipboard, mishare};
+pub use config::{AppConfig, ClipboardSyncMode, MirrorBackend, UpdateSource};
+pub use features::{clipboard, mirror, mishare};
 pub use identity::{
     Account, AccountRecord, AccountStore, Credentials, DeviceProfile, QrLogin, ServiceRegion,
 };

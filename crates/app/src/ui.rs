@@ -118,9 +118,26 @@ pub enum Screen {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsSubPage {
+    Local,
     Main,
+    Mirror,
     ClipboardSync,
+    Modules,
     LanPcTransfer,
+}
+
+enum ModuleOpEvent {
+    Progress(mi_core::modules::ModuleDownloadProgress),
+    Done {
+        id: &'static str,
+        result: Result<PathBuf, String>,
+    },
+    UpdateChecked {
+        id: &'static str,
+        result: Result<mi_core::modules::ModuleUpdateCheck, String>,
+    },
+    ExtractProgress(String),
+    ExtractDone(Result<String, String>),
 }
 
 impl Screen {
@@ -197,6 +214,8 @@ pub struct MiApp {
     session_status: String,
     lan_pc_listening_port: Option<u16>,
     lan_pc_advertising: bool,
+    mirror_active: bool,
+    mirror_device_name: Option<String>,
     devices: Vec<DeviceEndpoint>,
     connected_peers: Vec<(std::net::Ipv4Addr, u16)>,
     send_queue: Vec<PathBuf>,
@@ -267,6 +286,18 @@ pub struct MiApp {
     firewall_status: Option<(bool, String)>,
     #[cfg(windows)]
     firewall_rx: Option<std::sync::mpsc::Receiver<crate::firewall::FirewallOutcome>>,
+    module_op_id: Option<&'static str>,
+    module_op_progress: Option<mi_core::modules::ModuleDownloadProgress>,
+    module_op_cancel: Option<Arc<AtomicBool>>,
+    module_op_rx: Option<std::sync::mpsc::Receiver<ModuleOpEvent>>,
+    module_extract_busy: bool,
+    module_extract_status: Option<String>,
+    module_update_checking: bool,
+    module_update_available: Option<mi_core::modules::ModuleReleaseInfo>,
+    module_remove_runtime_on_uninstall: bool,
+    module_status_banner: Option<(bool, String)>,
+    module_states: Vec<(&'static str, mi_core::modules::ModuleStatus)>,
+    module_states_at: std::time::Instant,
 }
 
 impl MiApp {
@@ -468,6 +499,8 @@ impl MiApp {
             session_status: ipc_fallback_err.clone().unwrap_or(session_status),
             lan_pc_listening_port: None,
             lan_pc_advertising: false,
+            mirror_active: false,
+            mirror_device_name: None,
             devices,
             connected_peers,
             send_queue: initial_send_files,
@@ -540,6 +573,21 @@ impl MiApp {
             firewall_status: None,
             #[cfg(windows)]
             firewall_rx: None,
+            module_op_id: None,
+            module_op_progress: None,
+            module_op_cancel: None,
+            module_op_rx: None,
+            module_extract_busy: false,
+            module_extract_status: None,
+            module_update_checking: false,
+            module_update_available: None,
+            module_remove_runtime_on_uninstall: false,
+            module_status_banner: None,
+            module_states: mi_core::modules::BUILTIN_MODULES
+                .iter()
+                .map(|m| (m.id, mi_core::modules::inspect_module(m.id)))
+                .collect(),
+            module_states_at: std::time::Instant::now(),
         };
         if !preview_mode && initial_screen != Screen::SendFiles {
             app.start_update_check(&cc.egui_ctx, false);
@@ -904,6 +952,13 @@ impl MiApp {
                 } => {
                     self.lan_pc_listening_port = listening_port;
                     self.lan_pc_advertising = advertising;
+                }
+                DaemonEvent::MirrorStateChanged {
+                    active,
+                    device_name,
+                } => {
+                    self.mirror_active = active;
+                    self.mirror_device_name = device_name;
                 }
                 DaemonEvent::Log(line) => {
                     self.logs.push_back(line);
@@ -1387,8 +1442,281 @@ impl MiApp {
 
     fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
         match self.settings_sub_page {
+            SettingsSubPage::Local => {
+                if paint_subpage_header(ui, width, "本机与存储", "back_local") {
+                    self.settings_sub_page = SettingsSubPage::Main;
+                }
+                ui.add_space(10.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("device_storage")
+                    .show(ui, |ui| {
+                        // Card 0: 本机设备名称 (editable; persisted via save_config)
+                        let dev_card_h = 88.0_f32;
+                        let (dc, _) =
+                            ui.allocate_exact_size(Vec2::new(width, dev_card_h), Sense::hover());
+                        ui.painter()
+                            .rect_filled(dc, CornerRadius::same(16), CARD_BG);
+                        ui.painter().rect_stroke(
+                            dc,
+                            CornerRadius::same(16),
+                            Stroke::new(1.0_f32, CARD_BORDER),
+                            StrokeKind::Inside,
+                        );
+                        let pad = 14.0_f32;
+                        let inner_w = width - pad * 2.0;
+                        ui.painter().text(
+                            Pos2::new(dc.left() + pad, dc.top() + 18.0),
+                            Align2::LEFT_CENTER,
+                            "本机设备名称",
+                            FontId::proportional(13.0),
+                            TEXT_PRIMARY,
+                        );
+                        ui.painter().text(
+                            Pos2::new(dc.right() - pad, dc.top() + 18.0),
+                            Align2::RIGHT_CENTER,
+                            "用于区分多台电脑",
+                            FontId::proportional(11.0),
+                            TEXT_MUTED,
+                        );
+                        let restore_w = 76.0_f32;
+                        let dev_input_w = inner_w - restore_w - 8.0;
+                        let dev_input_rect = Rect::from_min_size(
+                            Pos2::new(dc.left() + pad, dc.top() + 32.0),
+                            Vec2::new(dev_input_w, 30.0),
+                        );
+                        let mut dev_edit_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(dev_input_rect));
+                        let dev_te = egui::TextEdit::singleline(&mut self.device_name_text)
+                            .char_limit(64)
+                            .desired_width(dev_input_w)
+                            .font(FontId::proportional(12.0))
+                            .vertical_align(Align::Center)
+                            .margin(Margin::symmetric(10, 5));
+                        let dev_resp = dev_edit_ui.add_sized(Vec2::new(dev_input_w, 30.0), dev_te);
+                        let (enter_pressed, next_ime_composing, suppress_enter) = ui.input(|i| {
+                            let enter = i.key_pressed(egui::Key::Enter);
+                            let (composing, suppress) = resolve_device_name_ime_state(
+                                self.device_name_ime_composing,
+                                &i.events,
+                            );
+                            (enter, composing, suppress)
+                        });
+                        if dev_resp.has_focus() || dev_resp.lost_focus() {
+                            self.device_name_ime_composing = next_ime_composing;
+                        } else {
+                            self.device_name_ime_composing = false;
+                        }
+                        // While an IME composition is active (or just committed in this frame),
+                        // pressing Enter confirms the IME candidate rather than finishing
+                        // device-name editing. Re-focus the TextEdit if egui blurred it on Enter.
+                        let ime_enter_consumed = enter_pressed && suppress_enter;
+                        if ime_enter_consumed && dev_resp.lost_focus() {
+                            dev_resp.request_focus();
+                        }
+                        let dev_enter = !suppress_enter
+                            && enter_pressed
+                            && (dev_resp.has_focus() || dev_resp.lost_focus());
+                        let dev_finished =
+                            (!ime_enter_consumed && dev_resp.lost_focus()) || dev_enter;
+                        // Resolve the restore button before the lost-focus save:
+                        // clicking it also makes the text field lose focus in the
+                        // same frame, and handling lost_focus first would save the
+                        // typed name (one refresh) only to overwrite it with the
+                        // hostname (a second save/refresh). The rects are disjoint,
+                        // so painting the button here changes nothing visually.
+                        let restore_rect = Rect::from_min_size(
+                            Pos2::new(dev_input_rect.right() + 8.0, dc.top() + 32.0),
+                            Vec2::new(restore_w, 30.0),
+                        );
+                        let restore_clicked = paint_soft_button(
+                            ui,
+                            restore_rect,
+                            "恢复主机名",
+                            "btn_restore_hostname",
+                        )
+                        .clicked();
+                        if restore_clicked {
+                            // Skip any same-frame lost_focus/Enter save; the final
+                            // (and only) saved value is the hostname.
+                            self.device_name_ime_composing = false;
+                            let host = AppConfig::default().device_name;
+                            self.device_name_text = host.clone();
+                            self.config.device_name = host;
+                            self.save_config(ctx);
+                        } else if dev_finished {
+                            self.device_name_ime_composing = false;
+                            if dev_enter && dev_resp.has_focus() {
+                                dev_resp.surrender_focus();
+                            }
+                            // Same rule as the daemon's `sanitize_updated_config`:
+                            // trim, then reject empty or control-character names
+                            // (rolling the text field back to the current config
+                            // value instead of saving a name the daemon would
+                            // silently revert), otherwise keep at most 64 chars.
+                            let trimmed_name = self.device_name_text.trim();
+                            if trimmed_name.is_empty() || trimmed_name.chars().any(char::is_control)
+                            {
+                                self.device_name_text = self.config.device_name.clone();
+                            } else {
+                                let trimmed: String = trimmed_name.chars().take(64).collect();
+                                self.device_name_text = trimmed.clone();
+                                if self.config.device_name != trimmed {
+                                    self.config.device_name = trimmed;
+                                    self.save_config(ctx);
+                                }
+                            }
+                        }
+                        ui.painter().text(
+                            Pos2::new(dc.left() + pad, dc.top() + 76.0),
+                            Align2::LEFT_CENTER,
+                            "保存后将在下次连接或重新发现设备时生效",
+                            FontId::proportional(10.8),
+                            TEXT_MUTED,
+                        );
+
+                        ui.add_space(6.0);
+
+                        // Card 1: 接收文件存储位置 (exact fixed geometry, zero clipping!)
+                        let card1_h = 108.0_f32;
+                        let (c1, _) =
+                            ui.allocate_exact_size(Vec2::new(width, card1_h), Sense::hover());
+                        ui.painter()
+                            .rect_filled(c1, CornerRadius::same(16), CARD_BG);
+                        ui.painter().rect_stroke(
+                            c1,
+                            CornerRadius::same(16),
+                            Stroke::new(1.0_f32, CARD_BORDER),
+                            StrokeKind::Inside,
+                        );
+                        let pad = 14.0_f32;
+                        let inner_w = width - pad * 2.0;
+
+                        // Top row of card 1
+                        ui.painter().text(
+                            Pos2::new(c1.left() + pad, c1.top() + 18.0),
+                            Align2::LEFT_CENTER,
+                            "接收文件存储位置",
+                            FontId::proportional(13.0),
+                            TEXT_PRIMARY,
+                        );
+                        let open_rect = Rect::from_min_size(
+                            Pos2::new(c1.right() - pad - 60.0, c1.top() + 6.0),
+                            Vec2::new(60.0, 24.0),
+                        );
+                        let open_resp = ui
+                            .interact(open_rect, ui.id().with("open_dir_lnk"), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        ui.painter().text(
+                            Pos2::new(open_rect.right(), open_rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            "打开目录",
+                            FontId::proportional(12.0),
+                            if open_resp.hovered() {
+                                BLUE_HOVER
+                            } else {
+                                BLUE_LINK
+                            },
+                        );
+                        if open_resp.clicked() {
+                            let _ = std::fs::create_dir_all(&self.config.receive_dir);
+                            let _ = open::that(&self.config.receive_dir);
+                        }
+
+                        // Input + Browse row
+                        let browse_w = 72.0_f32;
+                        let input_w = inner_w - browse_w - 8.0;
+                        let input_rect = Rect::from_min_size(
+                            Pos2::new(c1.left() + pad, c1.top() + 34.0),
+                            Vec2::new(input_w, 30.0),
+                        );
+                        let mut edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(input_rect));
+                        let te = egui::TextEdit::singleline(&mut self.path_text)
+                            .desired_width(input_w)
+                            .font(FontId::proportional(12.0))
+                            .vertical_align(Align::Center)
+                            .margin(Margin::symmetric(10, 5));
+                        let te_resp = edit_ui.add_sized(Vec2::new(input_w, 30.0), te);
+                        if te_resp.changed() {
+                            // Do not mutate `self.config.receive_dir` until validated on
+                            // blur so invalid edits never leak into unrelated saves (M-14).
+                            self.schedule_dir_exists_check(ctx, 250);
+                        }
+                        if te_resp.lost_focus() {
+                            let trimmed = self.path_text.trim();
+                            let candidate = PathBuf::from(trimmed);
+                            if !trimmed.is_empty()
+                                && !trimmed.contains('\0')
+                                && candidate.is_absolute()
+                            {
+                                if self.config.receive_dir != candidate {
+                                    self.config.receive_dir = candidate;
+                                }
+                                self.save_config(ctx);
+                            } else {
+                                // Roll back the invalid draft to the last valid directory (M-14).
+                                self.path_text = self.config.receive_dir.display().to_string();
+                                self.logs.push_back(
+                                    "接收目录无效（须为非空绝对路径），已恢复原目录。".into(),
+                                );
+                            }
+                        }
+
+                        let browse_rect = Rect::from_min_size(
+                            Pos2::new(input_rect.right() + 8.0, c1.top() + 34.0),
+                            Vec2::new(browse_w, 30.0),
+                        );
+                        if paint_soft_button(ui, browse_rect, "浏览...", "btn_browse_dir").clicked()
+                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                        {
+                            self.path_text = dir.display().to_string();
+                            self.config.receive_dir = dir;
+                            self.save_config(ctx);
+                        }
+
+                        // Exists hint (cached — zero per-frame disk I/O!)
+                        let exists = self.dir_exists;
+                        ui.painter().text(
+                            Pos2::new(c1.left() + pad, c1.top() + 71.0),
+                            Align2::LEFT_CENTER,
+                            if exists {
+                                "● 目录已存在，后续新功能将统一收纳于本页"
+                            } else {
+                                "• 目录暂不存在，接收文件时会自动创建"
+                            },
+                            FontId::proportional(10.8),
+                            if exists { GREEN_TEXT } else { AMBER },
+                        );
+
+                        // 4 Quick Preset Buttons (cached once at startup)
+                        let presets = self.dir_presets.clone();
+                        let gap = 6.0_f32;
+                        let pw = (inner_w - gap * 3.0) / 4.0;
+                        for (i, (label, path)) in presets.into_iter().enumerate() {
+                            let pr = Rect::from_min_size(
+                                Pos2::new(c1.left() + pad + i as f32 * (pw + gap), c1.top() + 81.0),
+                                Vec2::new(pw, 21.0),
+                            );
+                            if paint_preset_button(ui, pr, label, ("preset_dir", i)).clicked() {
+                                self.path_text = path.display().to_string();
+                                self.config.receive_dir = path;
+                                self.save_config(ctx);
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                    });
+                return;
+            }
+            SettingsSubPage::Mirror => {
+                self.render_mirror_subpage(ui, ctx, width);
+                return;
+            }
             SettingsSubPage::ClipboardSync => {
                 self.render_clipboard_subpage(ui, ctx, width);
+                return;
+            }
+            SettingsSubPage::Modules => {
+                self.render_modules_subpage(ui, ctx, width);
                 return;
             }
             SettingsSubPage::LanPcTransfer => {
@@ -1508,6 +1836,42 @@ impl MiApp {
             self.render_step_bar(ui, ctx, width);
         }
 
+        // Show the optional 「妙享桌面」 homepage entry ONLY when the module is installed & compatible.
+        self.refresh_module_states(false);
+        let mirror_status = self.cached_module_state(mi_core::modules::MODULE_ID_MIRROR);
+        let show_mirror_entry = matches!(
+            mirror_status,
+            mi_core::modules::ModuleStatus::Ready { .. }
+                | mi_core::modules::ModuleStatus::NeedsOfficialDeps { .. }
+        );
+        if self.feature_hub_mode && show_mirror_entry {
+            ui.add_space(6.0);
+            let (mcard, _) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::hover());
+            ui.painter()
+                .rect_filled(mcard, CornerRadius::same(14), CARD_BG);
+            let is_ready = matches!(mirror_status, mi_core::modules::ModuleStatus::Ready { .. });
+            let (subtitle, badge, active_color) = if self.mirror_active {
+                ("正在投屏，点击管理或结束投屏", "投屏中", true)
+            } else if is_ready {
+                ("选择手机或平板并管理投屏", "选择设备", false)
+            } else {
+                ("模块已安装，点击自动补齐组件", "待启用", false)
+            };
+            if paint_nav_row(
+                ui,
+                mcard,
+                14.0,
+                "妙享桌面",
+                subtitle,
+                badge,
+                active_color,
+                "nav_mirror_home",
+            ) {
+                self.refresh_module_states(true);
+                self.settings_sub_page = SettingsSubPage::Mirror;
+            }
+        }
+
         ui.add_space(6.0);
 
         // Middle cards scroll when the window is clamped into a small work
@@ -1517,576 +1881,368 @@ impl MiApp {
         //   6 (space) + 14 (caption) + 5 + 38 (CTA) + 6 + 22 (link bar)
         //   + 2 + 18 (update footer) = 111 logical points.
         let footer_reserve_h = 111.0_f32;
-        // Cards content height: device-name 88 + 6 + receive-dir 108 + 6
-        //   + feature rows (7 * 38 + 4 = 270) + 6 + system toggles 194 = 678.
-        let cards_h = 678.0_f32;
-        let avail_h = (ui.available_height() - footer_reserve_h)
-            .max(180.0)
-            .min(cards_h);
+        let avail_h = (ui.available_height() - footer_reserve_h).max(180.0);
         let mut dirty = false;
         egui::ScrollArea::vertical()
             .id_salt("settings_cards_scroll")
             .auto_shrink([false, false])
             .max_height(avail_h)
             .show(ui, |ui| {
-                // Card 0: 本机设备名称 (editable; persisted via save_config)
-                let dev_card_h = 88.0_f32;
-                let (dc, _) = ui.allocate_exact_size(Vec2::new(width, dev_card_h), Sense::hover());
-                ui.painter()
-                    .rect_filled(dc, CornerRadius::same(16), CARD_BG);
-                ui.painter().rect_stroke(
-                    dc,
-                    CornerRadius::same(16),
-                    Stroke::new(1.0_f32, CARD_BORDER),
-                    StrokeKind::Inside,
-                );
-                let pad = 14.0_f32;
-                let inner_w = width - pad * 2.0;
-                ui.painter().text(
-                    Pos2::new(dc.left() + pad, dc.top() + 18.0),
-                    Align2::LEFT_CENTER,
-                    "本机设备名称",
-                    FontId::proportional(13.0),
-                    TEXT_PRIMARY,
-                );
-                ui.painter().text(
-                    Pos2::new(dc.right() - pad, dc.top() + 18.0),
-                    Align2::RIGHT_CENTER,
-                    "用于区分多台电脑",
-                    FontId::proportional(11.0),
-                    TEXT_MUTED,
-                );
-                let restore_w = 76.0_f32;
-                let dev_input_w = inner_w - restore_w - 8.0;
-                let dev_input_rect = Rect::from_min_size(
-                    Pos2::new(dc.left() + pad, dc.top() + 32.0),
-                    Vec2::new(dev_input_w, 30.0),
-                );
-                let mut dev_edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(dev_input_rect));
-                let dev_te = egui::TextEdit::singleline(&mut self.device_name_text)
-                    .char_limit(64)
-                    .desired_width(dev_input_w)
-                    .font(FontId::proportional(12.0))
-                    .vertical_align(Align::Center)
-                    .margin(Margin::symmetric(10, 5));
-                let dev_resp = dev_edit_ui.add_sized(Vec2::new(dev_input_w, 30.0), dev_te);
-                let (enter_pressed, next_ime_composing, suppress_enter) = ui.input(|i| {
-                    let enter = i.key_pressed(egui::Key::Enter);
-                    let (composing, suppress) =
-                        resolve_device_name_ime_state(self.device_name_ime_composing, &i.events);
-                    (enter, composing, suppress)
-                });
-                if dev_resp.has_focus() || dev_resp.lost_focus() {
-                    self.device_name_ime_composing = next_ime_composing;
-                } else {
-                    self.device_name_ime_composing = false;
-                }
-                // While an IME composition is active (or just committed in this frame),
-                // pressing Enter confirms the IME candidate rather than finishing
-                // device-name editing. Re-focus the TextEdit if egui blurred it on Enter.
-                let ime_enter_consumed = enter_pressed && suppress_enter;
-                if ime_enter_consumed && dev_resp.lost_focus() {
-                    dev_resp.request_focus();
-                }
-                let dev_enter = !suppress_enter
-                    && enter_pressed
-                    && (dev_resp.has_focus() || dev_resp.lost_focus());
-                let dev_finished = (!ime_enter_consumed && dev_resp.lost_focus()) || dev_enter;
-                // Resolve the restore button before the lost-focus save:
-                // clicking it also makes the text field lose focus in the
-                // same frame, and handling lost_focus first would save the
-                // typed name (one refresh) only to overwrite it with the
-                // hostname (a second save/refresh). The rects are disjoint,
-                // so painting the button here changes nothing visually.
-                let restore_rect = Rect::from_min_size(
-                    Pos2::new(dev_input_rect.right() + 8.0, dc.top() + 32.0),
-                    Vec2::new(restore_w, 30.0),
-                );
-                let restore_clicked =
-                    paint_soft_button(ui, restore_rect, "恢复主机名", "btn_restore_hostname")
-                        .clicked();
-                if restore_clicked {
-                    // Skip any same-frame lost_focus/Enter save; the final
-                    // (and only) saved value is the hostname.
-                    self.device_name_ime_composing = false;
-                    let host = AppConfig::default().device_name;
-                    self.device_name_text = host.clone();
-                    self.config.device_name = host;
-                    self.save_config(ctx);
-                } else if dev_finished {
-                    self.device_name_ime_composing = false;
-                    if dev_enter && dev_resp.has_focus() {
-                        dev_resp.surrender_focus();
-                    }
-                    // Same rule as the daemon's `sanitize_updated_config`:
-                    // trim, then reject empty or control-character names
-                    // (rolling the text field back to the current config
-                    // value instead of saving a name the daemon would
-                    // silently revert), otherwise keep at most 64 chars.
-                    let trimmed_name = self.device_name_text.trim();
-                    if trimmed_name.is_empty() || trimmed_name.chars().any(char::is_control) {
-                        self.device_name_text = self.config.device_name.clone();
-                    } else {
-                        let trimmed: String = trimmed_name.chars().take(64).collect();
-                        self.device_name_text = trimmed.clone();
-                        if self.config.device_name != trimmed {
-                            self.config.device_name = trimmed;
-                            self.save_config(ctx);
-                        }
-                    }
-                }
-                ui.painter().text(
-                    Pos2::new(dc.left() + pad, dc.top() + 76.0),
-                    Align2::LEFT_CENTER,
-                    "保存后将在下次连接或重新发现设备时生效",
-                    FontId::proportional(10.8),
-                    TEXT_MUTED,
-                );
-
-                ui.add_space(6.0);
-
-                // Card 1: 接收文件存储位置 (exact fixed geometry, zero clipping!)
-                let card1_h = 108.0_f32;
-                let (c1, _) = ui.allocate_exact_size(Vec2::new(width, card1_h), Sense::hover());
-                ui.painter()
-                    .rect_filled(c1, CornerRadius::same(16), CARD_BG);
-                ui.painter().rect_stroke(
-                    c1,
-                    CornerRadius::same(16),
-                    Stroke::new(1.0_f32, CARD_BORDER),
-                    StrokeKind::Inside,
-                );
-                let pad = 14.0_f32;
-                let inner_w = width - pad * 2.0;
-
-                // Top row of card 1
-                ui.painter().text(
-                    Pos2::new(c1.left() + pad, c1.top() + 18.0),
-                    Align2::LEFT_CENTER,
-                    "接收文件存储位置",
-                    FontId::proportional(13.0),
-                    TEXT_PRIMARY,
-                );
-                let open_rect = Rect::from_min_size(
-                    Pos2::new(c1.right() - pad - 60.0, c1.top() + 6.0),
-                    Vec2::new(60.0, 24.0),
-                );
-                let open_resp = ui
-                    .interact(open_rect, ui.id().with("open_dir_lnk"), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                ui.painter().text(
-                    Pos2::new(open_rect.right(), open_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    "打开目录",
-                    FontId::proportional(12.0),
-                    if open_resp.hovered() {
-                        BLUE_HOVER
-                    } else {
-                        BLUE_LINK
-                    },
-                );
-                if open_resp.clicked() {
-                    let _ = std::fs::create_dir_all(&self.config.receive_dir);
-                    let _ = open::that(&self.config.receive_dir);
-                }
-
-                // Input + Browse row
-                let browse_w = 72.0_f32;
-                let input_w = inner_w - browse_w - 8.0;
-                let input_rect = Rect::from_min_size(
-                    Pos2::new(c1.left() + pad, c1.top() + 34.0),
-                    Vec2::new(input_w, 30.0),
-                );
-                let mut edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(input_rect));
-                let te = egui::TextEdit::singleline(&mut self.path_text)
-                    .desired_width(input_w)
-                    .font(FontId::proportional(12.0))
-                    .vertical_align(Align::Center)
-                    .margin(Margin::symmetric(10, 5));
-                let te_resp = edit_ui.add_sized(Vec2::new(input_w, 30.0), te);
-                if te_resp.changed() {
-                    // Do not mutate `self.config.receive_dir` until validated on
-                    // blur so invalid edits never leak into unrelated saves (M-14).
-                    self.schedule_dir_exists_check(ctx, 250);
-                }
-                if te_resp.lost_focus() {
-                    let trimmed = self.path_text.trim();
-                    let candidate = PathBuf::from(trimmed);
-                    if !trimmed.is_empty() && !trimmed.contains('\0') && candidate.is_absolute() {
-                        if self.config.receive_dir != candidate {
-                            self.config.receive_dir = candidate;
-                        }
-                        self.save_config(ctx);
-                    } else {
-                        // Roll back the invalid draft to the last valid directory (M-14).
-                        self.path_text = self.config.receive_dir.display().to_string();
-                        self.logs
-                            .push_back("接收目录无效（须为非空绝对路径），已恢复原目录。".into());
-                    }
-                }
-
-                let browse_rect = Rect::from_min_size(
-                    Pos2::new(input_rect.right() + 8.0, c1.top() + 34.0),
-                    Vec2::new(browse_w, 30.0),
-                );
-                if paint_soft_button(ui, browse_rect, "浏览...", "btn_browse_dir").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.path_text = dir.display().to_string();
-                    self.config.receive_dir = dir;
-                    self.save_config(ctx);
-                }
-
-                // Exists hint (cached — zero per-frame disk I/O!)
-                let exists = self.dir_exists;
-                ui.painter().text(
-                    Pos2::new(c1.left() + pad, c1.top() + 71.0),
-                    Align2::LEFT_CENTER,
-                    if exists {
-                        "● 目录已存在，后续新功能将统一收纳于本页"
-                    } else {
-                        "• 目录暂不存在，接收文件时会自动创建"
-                    },
-                    FontId::proportional(10.8),
-                    if exists { GREEN_TEXT } else { AMBER },
-                );
-
-                // 4 Quick Preset Buttons (cached once at startup)
-                let presets = self.dir_presets.clone();
-                let gap = 6.0_f32;
-                let pw = (inner_w - gap * 3.0) / 4.0;
-                for (i, (label, path)) in presets.into_iter().enumerate() {
-                    let pr = Rect::from_min_size(
-                        Pos2::new(c1.left() + pad + i as f32 * (pw + gap), c1.top() + 81.0),
-                        Vec2::new(pw, 21.0),
-                    );
-                    if paint_preset_button(ui, pr, label, ("preset_dir", i)).clicked() {
-                        self.path_text = path.display().to_string();
-                        self.config.receive_dir = path;
-                        self.save_config(ctx);
-                    }
-                }
-
-                ui.add_space(6.0);
-
-                // Card 2: Feature toggles + Secondary sub-page entries (Clipboard targeting & LAN PC transfer)
                 let row_h = 38.0_f32;
-                let (c2, _) =
-                    ui.allocate_exact_size(Vec2::new(width, row_h * 7.0 + 4.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(c2, CornerRadius::same(16), CARD_BG);
-                ui.painter().rect_stroke(
-                    c2,
-                    CornerRadius::same(16),
-                    Stroke::new(1.0_f32, CARD_BORDER),
-                    StrokeKind::Inside,
-                );
-                // FIX_PLAN 2.4 (plan A): on non-Windows there is no
-                // confirmation popup, so say plainly that turning this off
-                // rejects every incoming file.
-                #[cfg(target_os = "windows")]
-                let auto_accept_sub = "免确认弹窗，收到发送请求后直接接收";
-                #[cfg(not(target_os = "windows"))]
-                let auto_accept_sub = "Linux 暂不支持弹窗确认；关闭此项将拒收全部来文件";
+                let pad = 14.0_f32;
+                if settings_group(ui, width, "设备与扩展", true) {
+                    let row_rect = group_rows(ui, width, 2);
+                    if paint_nav_row(
+                        ui,
+                        row_rect(0),
+                        pad,
+                        "本机与存储",
+                        "设备名称、接收文件保存位置",
+                        "设置",
+                        false,
+                        "nav_local",
+                    ) {
+                        self.settings_sub_page = SettingsSubPage::Local;
+                    }
+                    // Row 4: 二级页面入口 — 扩展中心（内置 GitHub / 国内镜像下载）
+                    let r4 = row_rect(1);
+                    let mods_badge = if self.module_op_id.is_some() {
+                        "下载中…".to_owned()
+                    } else if self.module_extract_busy {
+                        "提取依赖…".to_owned()
+                    } else {
+                        match &mirror_status {
+                            mi_core::modules::ModuleStatus::Ready { .. } => {
+                                format!(
+                                    "已安装 {}",
+                                    mi_core::modules::BUILTIN_MODULES
+                                        .iter()
+                                        .filter(|m| !matches!(
+                                            self.cached_module_state(m.id),
+                                            mi_core::modules::ModuleStatus::NotInstalled
+                                        ))
+                                        .count()
+                                )
+                            }
+                            mi_core::modules::ModuleStatus::NeedsOfficialDeps { .. } => {
+                                "待启用".to_owned()
+                            }
+                            mi_core::modules::ModuleStatus::Incompatible { .. } => {
+                                "版本不兼容".to_owned()
+                            }
+                            mi_core::modules::ModuleStatus::NotInstalled => "可选扩展".to_owned(),
+                        }
+                    };
+                    if paint_nav_row(
+                        ui,
+                        r4,
+                        pad,
+                        "扩展中心",
+                        "安装、更新和管理可选模块",
+                        &mods_badge,
+                        matches!(mirror_status, mi_core::modules::ModuleStatus::Ready { .. }),
+                        "nav_modules_sub",
+                    ) {
+                        self.refresh_module_states(true);
+                        self.settings_sub_page = SettingsSubPage::Modules;
+                    }
+                }
+                if settings_group(ui, width, "文件传输", true) {
+                    let row_rect = group_rows(ui, width, 5);
+                    #[cfg(target_os = "windows")]
+                    let auto_accept_sub = "免确认弹窗，收到发送请求后直接接收";
+                    #[cfg(not(target_os = "windows"))]
+                    let auto_accept_sub = "Linux 暂不支持弹窗确认；关闭此项将拒收全部来文件";
+                    // Row 2: 自动接收来文件
+                    let r2 = row_rect(0);
+                    dirty |= paint_toggle_row(
+                        ui,
+                        r2,
+                        pad,
+                        "自动接收来文件",
+                        auto_accept_sub,
+                        &mut self.config.auto_accept_incoming,
+                        "tg_auto_acc",
+                    );
 
-                let row_rect = |i: usize| -> Rect {
-                    let y = c2.top() + 2.0 + i as f32 * row_h;
-                    Rect::from_min_size(Pos2::new(c2.left(), y), Vec2::new(width, row_h))
-                };
-                for i in 1..7 {
-                    let r = row_rect(i);
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(r.left() + pad, r.top()),
-                            Pos2::new(r.right() - pad, r.top()),
-                        ],
-                        Stroke::new(1.0_f32, DIVIDER),
+                    // Row 3: 高速传输（Wi-Fi 直连）
+                    let r3 = row_rect(1);
+                    dirty |= paint_toggle_row(
+                        ui,
+                        r3,
+                        pad,
+                        "高速传输（Wi-Fi 直连）",
+                        "默认优先局域网；仅无线网卡时传大文件会短暂切手机热点，传完自动切回",
+                        &mut self.config.high_speed_transfer,
+                        "tg_high_speed",
+                    );
+
+                    // Row 5: 二级页面入口 — 局域网 PC 互传（实验性）
+                    let r5_pc = row_rect(2);
+                    let lan_pc_badge = if !self.config.lan_pc_transfer_enabled {
+                        "已关闭".to_owned()
+                    } else if let Some(port) = self.lan_pc_listening_port {
+                        format!("端口 {port}")
+                    } else {
+                        "已开启".to_owned()
+                    };
+                    if paint_nav_row(
+                        ui,
+                        r5_pc,
+                        pad,
+                        "局域网 PC 互传（实验性）",
+                        "同账号双电脑局域网直传，默认关闭零风险",
+                        &lan_pc_badge,
+                        self.config.lan_pc_transfer_enabled,
+                        "nav_lan_pc_sub",
+                    ) {
+                        self.settings_sub_page = SettingsSubPage::LanPcTransfer;
+                    }
+
+                    // Row 6: 显示传输进度悬浮窗
+                    let r6_pop = row_rect(3);
+                    dirty |= paint_toggle_row(
+                        ui,
+                        r6_pop,
+                        pad,
+                        "显示传输进度悬浮窗",
+                        "收发文件时在右下角显示圆角进度卡片",
+                        &mut self.config.show_transfer_popup,
+                        "tg_popup",
+                    );
+
+                    // Row 7: 接收完成后打开目录
+                    let r7_open = row_rect(4);
+                    dirty |= paint_toggle_row(
+                        ui,
+                        r7_open,
+                        pad,
+                        "接收完成后打开目录",
+                        "单批接收完成自动弹出保存文件夹",
+                        &mut self.config.auto_open_folder_on_receive,
+                        "tg_open_dir",
                     );
                 }
+                if settings_group(ui, width, "剪贴板", false) {
+                    let row_rect = group_rows(ui, width, 2);
+                    // Row 0: 跨设备剪贴板同步
+                    let r0 = row_rect(0);
+                    dirty |= paint_toggle_row(
+                        ui,
+                        r0,
+                        pad,
+                        "跨设备剪贴板同步",
+                        "文字、图片双向同步（实时生效）",
+                        &mut self.config.clipboard_sync_enabled,
+                        "tg_clip",
+                    );
 
-                // Row 0: 跨设备剪贴板同步
-                let r0 = row_rect(0);
-                dirty |= paint_toggle_row(
-                    ui,
-                    r0,
-                    pad,
-                    "跨设备剪贴板同步",
-                    "文字、图片双向同步（实时生效）",
-                    &mut self.config.clipboard_sync_enabled,
-                    "tg_clip",
-                );
-
-                // Row 1: 二级页面入口 — 剪贴板定向同步与提示
-                let r1 = row_rect(1);
-                let clip_badge = if !self.config.clipboard_sync_enabled {
-                    "已关闭".to_owned()
-                } else {
-                    match self.config.clipboard_sync_mode {
-                        mi_core::ClipboardSyncMode::All => "全部设备".to_owned(),
-                        mi_core::ClipboardSyncMode::AllowList => {
-                            format!("指定 {} 台", self.config.clipboard_target_peers.len())
+                    // Row 1: 二级页面入口 — 剪贴板定向同步与提示
+                    let r1 = row_rect(1);
+                    let clip_badge = if !self.config.clipboard_sync_enabled {
+                        "已关闭".to_owned()
+                    } else {
+                        match self.config.clipboard_sync_mode {
+                            mi_core::ClipboardSyncMode::All => "全部设备".to_owned(),
+                            mi_core::ClipboardSyncMode::AllowList => {
+                                format!("指定 {} 台", self.config.clipboard_target_peers.len())
+                            }
                         }
+                    };
+                    if paint_nav_row(
+                        ui,
+                        r1,
+                        pad,
+                        "剪贴板定向同步与提示",
+                        "按设备白名单定向同步，并配置同步提示弹窗",
+                        &clip_badge,
+                        self.config.clipboard_sync_enabled
+                            && self.config.clipboard_sync_mode
+                                == mi_core::ClipboardSyncMode::AllowList,
+                        "nav_clip_sub",
+                    ) {
+                        self.settings_sub_page = SettingsSubPage::ClipboardSync;
                     }
-                };
-                if paint_nav_row(
-                    ui,
-                    r1,
-                    pad,
-                    "剪贴板定向同步与提示",
-                    "按设备白名单定向同步，并配置同步提示弹窗",
-                    &clip_badge,
-                    self.config.clipboard_sync_enabled
-                        && self.config.clipboard_sync_mode == mi_core::ClipboardSyncMode::AllowList,
-                    "nav_clip_sub",
-                ) {
-                    self.settings_sub_page = SettingsSubPage::ClipboardSync;
                 }
-
-                // Row 2: 自动接收来文件
-                let r2 = row_rect(2);
-                dirty |= paint_toggle_row(
-                    ui,
-                    r2,
-                    pad,
-                    "自动接收来文件",
-                    auto_accept_sub,
-                    &mut self.config.auto_accept_incoming,
-                    "tg_auto_acc",
-                );
-
-                // Row 3: 高速传输（Wi-Fi 直连）
-                let r3 = row_rect(3);
-                dirty |= paint_toggle_row(
-                    ui,
-                    r3,
-                    pad,
-                    "高速传输（Wi-Fi 直连）",
-                    "默认优先局域网/热点；开启后大文件可切 P2P 提速",
-                    &mut self.config.high_speed_transfer,
-                    "tg_high_speed",
-                );
-
-                // Row 4: 二级页面入口 — 局域网 PC 互传（实验性）
-                let r4 = row_rect(4);
-                let lan_pc_badge = if !self.config.lan_pc_transfer_enabled {
-                    "已关闭".to_owned()
-                } else if let Some(port) = self.lan_pc_listening_port {
-                    format!("端口 {port}")
-                } else {
-                    "已开启".to_owned()
-                };
-                if paint_nav_row(
-                    ui,
-                    r4,
-                    pad,
-                    "局域网 PC 互传（实验性）",
-                    "同账号双电脑局域网直传，默认关闭零风险",
-                    &lan_pc_badge,
-                    self.config.lan_pc_transfer_enabled,
-                    "nav_lan_pc_sub",
-                ) {
-                    self.settings_sub_page = SettingsSubPage::LanPcTransfer;
-                }
-
-                // Row 5: 显示传输进度悬浮窗
-                let r5 = row_rect(5);
-                dirty |= paint_toggle_row(
-                    ui,
-                    r5,
-                    pad,
-                    "显示传输进度悬浮窗",
-                    "收发文件时在右下角显示圆角进度卡片",
-                    &mut self.config.show_transfer_popup,
-                    "tg_popup",
-                );
-
-                // Row 6: 接收完成后打开目录
-                let r6 = row_rect(6);
-                dirty |= paint_toggle_row(
-                    ui,
-                    r6,
-                    pad,
-                    "接收完成后打开目录",
-                    "单批接收完成自动弹出保存文件夹",
-                    &mut self.config.auto_open_folder_on_receive,
-                    "tg_open_dir",
-                );
-
-                ui.add_space(6.0);
-
-                // Card 3: 4 System toggles + Tray icon open mode sliding switch (+ Windows Firewall row)
-                let c3_rows = if cfg!(windows) { 6.0_f32 } else { 5.0_f32 };
-                let (c3, _) =
-                    ui.allocate_exact_size(Vec2::new(width, row_h * c3_rows + 4.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(c3, CornerRadius::same(16), CARD_BG);
-                ui.painter().rect_stroke(
-                    c3,
-                    CornerRadius::same(16),
-                    Stroke::new(1.0_f32, CARD_BORDER),
-                    StrokeKind::Inside,
-                );
-                let sys_rows: [(&str, &str, &mut bool, &str); 4] = [
-                    (
-                        "开机自动启动",
-                        "登录系统后后台静默运行（默认开启）",
-                        &mut self.config.auto_start,
-                        "tg_autostart",
-                    ),
-                    (
-                        "在系统托盘显示图标",
-                        "隐藏后保留托盘入口以便随时唤起",
-                        &mut self.config.show_tray_icon,
-                        "tg_tray",
-                    ),
-                    (
-                        "右键菜单与「发送到」入口",
-                        "注册资源管理器「发送到」与「显示更多选项」发送项",
-                        &mut self.config.show_shell_menu,
-                        "tg_shell_menu",
-                    ),
-                    (
-                        "系统原生标题栏（高 DPI 兼容）",
-                        "Win10 默认自动开启；切换后重开窗口生效",
-                        &mut self.config.native_titlebar,
-                        "tg_native_titlebar",
-                    ),
-                ];
-                for (i, (title, sub, val, id)) in sys_rows.into_iter().enumerate() {
-                    let y = c3.top() + 2.0 + i as f32 * row_h;
-                    let r = Rect::from_min_size(Pos2::new(c3.left(), y), Vec2::new(width, row_h));
-                    if i > 0 {
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(r.left() + pad, r.top()),
-                                Pos2::new(r.right() - pad, r.top()),
-                            ],
-                            Stroke::new(1.0_f32, DIVIDER),
-                        );
+                if settings_group(ui, width, "启动与系统", false) {
+                    // Card 3: 4 System toggles + Tray icon open mode sliding switch (+ Windows Firewall row)
+                    let c3_rows = if cfg!(windows) { 6.0_f32 } else { 5.0_f32 };
+                    let (c3, _) = ui.allocate_exact_size(
+                        Vec2::new(width, row_h * c3_rows + 4.0),
+                        Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(c3, CornerRadius::same(16), CARD_BG);
+                    ui.painter().rect_stroke(
+                        c3,
+                        CornerRadius::same(16),
+                        Stroke::new(1.0_f32, CARD_BORDER),
+                        StrokeKind::Inside,
+                    );
+                    let sys_rows: [(&str, &str, &mut bool, &str); 4] = [
+                        (
+                            "开机自动启动",
+                            "登录系统后后台静默运行（默认开启）",
+                            &mut self.config.auto_start,
+                            "tg_autostart",
+                        ),
+                        (
+                            "在系统托盘显示图标",
+                            "隐藏后保留托盘入口以便随时唤起",
+                            &mut self.config.show_tray_icon,
+                            "tg_tray",
+                        ),
+                        (
+                            "右键菜单与「发送到」入口",
+                            "注册资源管理器「发送到」与「显示更多选项」发送项",
+                            &mut self.config.show_shell_menu,
+                            "tg_shell_menu",
+                        ),
+                        (
+                            "系统原生标题栏（高 DPI 兼容）",
+                            "Win10 默认自动开启；切换后重开窗口生效",
+                            &mut self.config.native_titlebar,
+                            "tg_native_titlebar",
+                        ),
+                    ];
+                    for (i, (title, sub, val, id)) in sys_rows.into_iter().enumerate() {
+                        let y = c3.top() + 2.0 + i as f32 * row_h;
+                        let r =
+                            Rect::from_min_size(Pos2::new(c3.left(), y), Vec2::new(width, row_h));
+                        if i > 0 {
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(r.left() + pad, r.top()),
+                                    Pos2::new(r.right() - pad, r.top()),
+                                ],
+                                Stroke::new(1.0_f32, DIVIDER),
+                            );
+                        }
+                        dirty |= paint_toggle_row(ui, r, pad, title, sub, val, id);
                     }
-                    dirty |= paint_toggle_row(ui, r, pad, title, sub, val, id);
-                }
-                // Row 5: Tray open mode sliding segmented control (双击 / 右键)
-                let mode_row = Rect::from_min_size(
-                    Pos2::new(c3.left(), c3.top() + 2.0 + 4.0 * row_h),
-                    Vec2::new(width, row_h),
-                );
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(mode_row.left() + pad, mode_row.top()),
-                        Pos2::new(mode_row.right() - pad, mode_row.top()),
-                    ],
-                    Stroke::new(1.0_f32, DIVIDER),
-                );
-                dirty |= paint_tray_mode_row(ui, mode_row, pad, &mut self.config.tray_open_mode);
-
-                #[cfg(windows)]
-                {
-                    let fw_row = Rect::from_min_size(
-                        Pos2::new(c3.left(), c3.top() + 2.0 + 5.0 * row_h),
+                    // Row 5: Tray open mode sliding segmented control (双击 / 右键)
+                    let mode_row = Rect::from_min_size(
+                        Pos2::new(c3.left(), c3.top() + 2.0 + 4.0 * row_h),
                         Vec2::new(width, row_h),
                     );
                     ui.painter().line_segment(
                         [
-                            Pos2::new(fw_row.left() + pad, fw_row.top()),
-                            Pos2::new(fw_row.right() - pad, fw_row.top()),
+                            Pos2::new(mode_row.left() + pad, mode_row.top()),
+                            Pos2::new(mode_row.right() - pad, mode_row.top()),
                         ],
                         Stroke::new(1.0_f32, DIVIDER),
                     );
-                    let btn_w = 76.0_f32;
-                    let btn_h = 26.0_f32;
-                    let btn_rect = Rect::from_min_size(
-                        Pos2::new(
-                            fw_row.right() - pad - btn_w,
-                            fw_row.center().y - btn_h * 0.5,
-                        ),
-                        Vec2::new(btn_w, btn_h),
-                    );
-                    let text_left = fw_row.left() + pad;
-                    let text_right = (btn_rect.left() - 8.0).max(text_left);
-                    let text_clip = Rect::from_min_max(
-                        Pos2::new(text_left, fw_row.top()),
-                        Pos2::new(text_right, fw_row.bottom()),
-                    );
-                    let text_painter = ui.painter().with_clip_rect(text_clip);
-                    text_painter.text(
-                        Pos2::new(text_left, fw_row.top() + 6.0),
-                        Align2::LEFT_TOP,
-                        "Windows 防火墙入站放行",
-                        FontId::proportional(12.8),
-                        TEXT_PRIMARY,
-                    );
-                    let (sub_text, sub_color) = if self.firewall_busy {
-                        ("正在等待管理员（UAC）授权并写入规则…", BLUE)
-                    } else if let Some((ok, ref msg)) = self.firewall_status {
-                        (msg.as_str(), if ok { GREEN } else { AMBER })
-                    } else {
-                        ("手机无法发电脑时点此放行（将弹出 UAC 授权）", TEXT_MUTED)
-                    };
-                    text_painter.text(
-                        Pos2::new(text_left, fw_row.top() + 22.0),
-                        Align2::LEFT_TOP,
-                        sub_text,
-                        FontId::proportional(10.5),
-                        sub_color,
-                    );
-                    if let Some((false, ref full_err)) = self.firewall_status {
-                        let sub_hover_rect = Rect::from_min_max(
-                            Pos2::new(text_left, fw_row.top() + 18.0),
+                    dirty |=
+                        paint_tray_mode_row(ui, mode_row, pad, &mut self.config.tray_open_mode);
+
+                    #[cfg(windows)]
+                    {
+                        let fw_row = Rect::from_min_size(
+                            Pos2::new(c3.left(), c3.top() + 2.0 + 5.0 * row_h),
+                            Vec2::new(width, row_h),
+                        );
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(fw_row.left() + pad, fw_row.top()),
+                                Pos2::new(fw_row.right() - pad, fw_row.top()),
+                            ],
+                            Stroke::new(1.0_f32, DIVIDER),
+                        );
+                        let btn_w = 76.0_f32;
+                        let btn_h = 26.0_f32;
+                        let btn_rect = Rect::from_min_size(
+                            Pos2::new(
+                                fw_row.right() - pad - btn_w,
+                                fw_row.center().y - btn_h * 0.5,
+                            ),
+                            Vec2::new(btn_w, btn_h),
+                        );
+                        let text_left = fw_row.left() + pad;
+                        let text_right = (btn_rect.left() - 8.0).max(text_left);
+                        let text_clip = Rect::from_min_max(
+                            Pos2::new(text_left, fw_row.top()),
                             Pos2::new(text_right, fw_row.bottom()),
                         );
-                        ui.interact(
-                            sub_hover_rect,
-                            egui::Id::new("fw_status_tip"),
-                            Sense::hover(),
-                        )
-                        .on_hover_text(full_err);
-                    }
-                    let btn_sense = if self.firewall_busy {
-                        Sense::hover()
-                    } else {
-                        Sense::click()
-                    };
-                    let btn_resp =
-                        ui.interact(btn_rect, egui::Id::new("btn_config_firewall"), btn_sense);
-                    if !self.firewall_busy && btn_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let btn_fill = if self.firewall_busy {
-                        BTN_SOFT_BG
-                    } else if btn_resp.hovered() {
-                        Color32::from_rgb(0xE8, 0xF1, 0xFF)
-                    } else {
-                        BTN_SOFT_BG
-                    };
-                    let btn_stroke = if self.firewall_busy {
-                        CARD_BORDER
-                    } else if btn_resp.hovered() {
-                        BLUE
-                    } else {
-                        CARD_BORDER
-                    };
-                    ui.painter()
-                        .rect_filled(btn_rect, CornerRadius::same(8), btn_fill);
-                    ui.painter().rect_stroke(
-                        btn_rect,
-                        CornerRadius::same(8),
-                        Stroke::new(1.0_f32, btn_stroke),
-                        StrokeKind::Inside,
-                    );
-                    ui.painter().text(
-                        btn_rect.center(),
-                        Align2::CENTER_CENTER,
-                        if self.firewall_busy {
-                            "配置中…"
+                        let text_painter = ui.painter().with_clip_rect(text_clip);
+                        text_painter.text(
+                            Pos2::new(text_left, fw_row.top() + 6.0),
+                            Align2::LEFT_TOP,
+                            "Windows 防火墙入站放行",
+                            FontId::proportional(12.8),
+                            TEXT_PRIMARY,
+                        );
+                        let (sub_text, sub_color) = if self.firewall_busy {
+                            ("正在等待管理员（UAC）授权并写入规则…", BLUE)
+                        } else if let Some((ok, ref msg)) = self.firewall_status {
+                            (msg.as_str(), if ok { GREEN } else { AMBER })
                         } else {
-                            "一键配置"
-                        },
-                        FontId::proportional(11.5),
-                        if self.firewall_busy { TEXT_MUTED } else { BLUE },
-                    );
-                    if !self.firewall_busy && btn_resp.clicked() {
-                        self.start_firewall_config(ctx);
+                            ("手机无法发电脑时点此放行（将弹出 UAC 授权）", TEXT_MUTED)
+                        };
+                        text_painter.text(
+                            Pos2::new(text_left, fw_row.top() + 22.0),
+                            Align2::LEFT_TOP,
+                            sub_text,
+                            FontId::proportional(10.5),
+                            sub_color,
+                        );
+                        if let Some((false, ref full_err)) = self.firewall_status {
+                            let sub_hover_rect = Rect::from_min_max(
+                                Pos2::new(text_left, fw_row.top() + 18.0),
+                                Pos2::new(text_right, fw_row.bottom()),
+                            );
+                            ui.interact(
+                                sub_hover_rect,
+                                egui::Id::new("fw_status_tip"),
+                                Sense::hover(),
+                            )
+                            .on_hover_text(full_err);
+                        }
+                        let btn_sense = if self.firewall_busy {
+                            Sense::hover()
+                        } else {
+                            Sense::click()
+                        };
+                        let btn_resp =
+                            ui.interact(btn_rect, egui::Id::new("btn_config_firewall"), btn_sense);
+                        if !self.firewall_busy && btn_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let btn_fill = if self.firewall_busy {
+                            BTN_SOFT_BG
+                        } else if btn_resp.hovered() {
+                            Color32::from_rgb(0xE8, 0xF1, 0xFF)
+                        } else {
+                            BTN_SOFT_BG
+                        };
+                        let btn_stroke = if self.firewall_busy {
+                            CARD_BORDER
+                        } else if btn_resp.hovered() {
+                            BLUE
+                        } else {
+                            CARD_BORDER
+                        };
+                        ui.painter()
+                            .rect_filled(btn_rect, CornerRadius::same(8), btn_fill);
+                        ui.painter().rect_stroke(
+                            btn_rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0_f32, btn_stroke),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            btn_rect.center(),
+                            Align2::CENTER_CENTER,
+                            if self.firewall_busy {
+                                "配置中…"
+                            } else {
+                                "一键配置"
+                            },
+                            FontId::proportional(11.5),
+                            if self.firewall_busy { TEXT_MUTED } else { BLUE },
+                        );
+                        if !self.firewall_busy && btn_resp.clicked() {
+                            self.start_firewall_config(ctx);
+                        }
                     }
                 }
             });
@@ -2521,6 +2677,1111 @@ impl MiApp {
                 );
             },
         );
+    }
+
+    fn refresh_module_states(&mut self, force: bool) {
+        if !force
+            && self.module_states_at.elapsed() < std::time::Duration::from_secs(2)
+            && !self.module_states.is_empty()
+        {
+            return;
+        }
+        self.module_states = mi_core::modules::BUILTIN_MODULES
+            .iter()
+            .map(|m| (m.id, mi_core::modules::inspect_module(m.id)))
+            .collect();
+        self.module_states_at = std::time::Instant::now();
+    }
+
+    fn cached_module_state(&self, id: &str) -> mi_core::modules::ModuleStatus {
+        self.module_states
+            .iter()
+            .find(|(k, _)| *k == id)
+            .map(|(_, v)| v.clone())
+            .unwrap_or(mi_core::modules::ModuleStatus::NotInstalled)
+    }
+
+    fn notify_daemon_reload_modules(&self) {
+        if let Some(d) = &self.daemon {
+            let _ = d.tx.try_send(DaemonCommand::ReloadModules);
+        }
+    }
+
+    fn start_module_install(
+        &mut self,
+        ctx: &egui::Context,
+        id: &'static str,
+        release_override: Option<mi_core::modules::ModuleReleaseInfo>,
+    ) {
+        if self.module_op_id.is_some() || self.module_extract_busy {
+            return;
+        }
+        let source = self.config.update_source;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let total = release_override
+            .as_ref()
+            .map(|r| r.size_bytes)
+            .or_else(|| mi_core::modules::find_module(id).map(|m| m.size_bytes))
+            .unwrap_or(0);
+        self.module_op_id = Some(id);
+        self.module_op_progress = Some(mi_core::modules::ModuleDownloadProgress {
+            downloaded: 0,
+            total,
+        });
+        self.module_op_cancel = Some(cancel);
+        self.module_op_rx = Some(rx);
+        self.module_status_banner = None;
+        let ctx_wake = ctx.clone();
+        if std::thread::Builder::new()
+            .name(format!("mi-mod-{id}"))
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let ctx_prog = ctx_wake.clone();
+                let res = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        let fut = async {
+                            if let Some(rel) = release_override {
+                                mi_core::modules::install_module_release(
+                                    &rel,
+                                    source,
+                                    cancel_bg,
+                                    move |prog| {
+                                        let _ = tx_prog.send(ModuleOpEvent::Progress(prog));
+                                        ctx_prog.request_repaint();
+                                    },
+                                )
+                                .await
+                            } else {
+                                mi_core::modules::install_module(
+                                    id,
+                                    source,
+                                    cancel_bg,
+                                    move |prog| {
+                                        let _ = tx_prog.send(ModuleOpEvent::Progress(prog));
+                                        ctx_prog.request_repaint();
+                                    },
+                                )
+                                .await
+                            }
+                        };
+                        rt.block_on(fut).map_err(|e| format!("{e:#}"))
+                    }
+                    Err(e) => Err(format!("创建异步运行时失败：{e}")),
+                };
+                let _ = tx.send(ModuleOpEvent::Done { id, result: res });
+                ctx_wake.request_repaint();
+            })
+            .is_err()
+        {
+            self.module_op_id = None;
+            self.module_op_progress = None;
+            self.module_op_cancel = None;
+            self.module_op_rx = None;
+            self.module_status_banner = Some((false, "启动模块下载线程失败".into()));
+        }
+    }
+
+    fn start_module_update_check(&mut self, ctx: &egui::Context, id: &'static str) {
+        if self.module_update_checking || self.module_op_id.is_some() {
+            return;
+        }
+        let source = self.config.update_source;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.module_update_checking = true;
+        self.module_op_rx = Some(rx);
+        self.module_status_banner = None;
+        let ctx_wake = ctx.clone();
+        if std::thread::Builder::new()
+            .name(format!("mi-mod-chk-{id}"))
+            .spawn(move || {
+                let res = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt
+                        .block_on(mi_core::modules::check_module_update(id, source))
+                        .map_err(|e| format!("{e:#}")),
+                    Err(e) => Err(format!("创建异步运行时失败：{e}")),
+                };
+                let _ = tx.send(ModuleOpEvent::UpdateChecked { id, result: res });
+                ctx_wake.request_repaint();
+            })
+            .is_err()
+        {
+            self.module_update_checking = false;
+            self.module_op_rx = None;
+            self.module_status_banner = Some((false, "启动更新检查线程失败".into()));
+        }
+    }
+
+    fn complete_mirror_setup(&mut self, ctx: &egui::Context) {
+        use mi_core::modules::{MODULE_ID_MIRROR, ModuleStatus};
+        match self.cached_module_state(MODULE_ID_MIRROR) {
+            ModuleStatus::NeedsOfficialDeps {
+                extractor_path: Some(ext),
+                manifest_path,
+                runtime_dir,
+                ..
+            }
+            | ModuleStatus::Ready {
+                extractor_path: Some(ext),
+                manifest_path,
+                runtime_dir,
+                ..
+            } => {
+                self.start_official_extract(ctx, ext, manifest_path, runtime_dir, None, false);
+            }
+            _ => self.module_status_banner = Some((false, "提取器缺失，请重新安装妙享模块".into())),
+        }
+    }
+
+    fn start_official_extract(
+        &mut self,
+        ctx: &egui::Context,
+        extractor_path: PathBuf,
+        manifest_path: PathBuf,
+        runtime_dir: PathBuf,
+        source_path: Option<PathBuf>,
+        verify_only: bool,
+    ) {
+        if self.module_extract_busy || self.module_op_id.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.module_extract_busy = true;
+        self.module_extract_status = Some(if verify_only {
+            "正在校验官方依赖签名与完整性…".into()
+        } else {
+            "正在从本机官方安装包提取并校验依赖（不会运行安装包）…".into()
+        });
+        self.module_op_rx = Some(rx);
+        self.module_status_banner = None;
+        let ctx_wake = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("mi-mirror-extract".into())
+            .spawn(move || {
+                use std::io::{BufRead, BufReader};
+                if !verify_only && source_path.is_none() {
+                    let res = mi_core::modules::mirror_setup::prepare(
+                        &extractor_path,
+                        &manifest_path,
+                        &runtime_dir,
+                        |msg| {
+                            let _ = tx.send(ModuleOpEvent::ExtractProgress(msg));
+                            ctx_wake.request_repaint();
+                        },
+                    )
+                    .and_then(|_| mi_core::modules::verify_ready_mirror_module())
+                    .map(|_| "妙享桌面已启用，可在首页选择设备".to_string())
+                    .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(ModuleOpEvent::ExtractDone(res));
+                    ctx_wake.request_repaint();
+                    return;
+                }
+                let mut cmd = std::process::Command::new(&extractor_path);
+                cmd.arg("--manifest")
+                    .arg(&manifest_path)
+                    .arg("--out")
+                    .arg(&runtime_dir)
+                    .arg("--json")
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                if verify_only {
+                    cmd.arg("--verify-only");
+                } else if let Some(src) = source_path {
+                    cmd.arg("--source").arg(src);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                let res = match cmd.spawn() {
+                    Ok(mut child) => {
+                        let mut last_err = String::new();
+                        let mut done_ok = false;
+                        let mut done_msg = String::new();
+                        if let Some(stdout) = child.stdout.take() {
+                            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                                    let ev = v.get("event").and_then(|s| s.as_str()).unwrap_or("");
+                                    match ev {
+                                        "progress" => {
+                                            if let Some(msg) =
+                                                v.get("message").and_then(|s| s.as_str())
+                                            {
+                                                let _ = tx.send(ModuleOpEvent::ExtractProgress(
+                                                    msg.to_owned(),
+                                                ));
+                                                ctx_wake.request_repaint();
+                                            }
+                                        }
+                                        "file" => {
+                                            let stage = v
+                                                .get("stage")
+                                                .and_then(|s| s.as_str())
+                                                .unwrap_or("");
+                                            let file = v
+                                                .get("file")
+                                                .and_then(|s| s.as_str())
+                                                .unwrap_or("");
+                                            let cur = v
+                                                .get("current")
+                                                .and_then(|n| n.as_u64())
+                                                .unwrap_or(0);
+                                            let total = v
+                                                .get("total")
+                                                .and_then(|n| n.as_u64())
+                                                .unwrap_or(0);
+                                            let label = if stage == "verify" {
+                                                "校验"
+                                            } else {
+                                                "提取"
+                                            };
+                                            let _ = tx.send(ModuleOpEvent::ExtractProgress(
+                                                format!("{label} ({cur}/{total}): {file}"),
+                                            ));
+                                            ctx_wake.request_repaint();
+                                        }
+                                        "done" => {
+                                            done_ok = v
+                                                .get("ok")
+                                                .and_then(|b| b.as_bool())
+                                                .unwrap_or(false);
+                                            done_msg = v
+                                                .get("message")
+                                                .and_then(|s| s.as_str())
+                                                .unwrap_or("")
+                                                .to_owned();
+                                            if !done_ok {
+                                                last_err = done_msg.clone();
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        let status = child.wait();
+                        if done_ok && matches!(status, Ok(st) if st.success()) {
+                            Ok(if done_msg.is_empty() {
+                                "官方依赖已提取并校验完成".into()
+                            } else {
+                                done_msg
+                            })
+                        } else if !last_err.is_empty() {
+                            Err(last_err)
+                        } else {
+                            Err(format!("提取工具退出异常: {status:?}"))
+                        }
+                    }
+                    Err(e) => Err(format!("启动提取工具失败：{e}")),
+                };
+                let _ = tx.send(ModuleOpEvent::ExtractDone(res));
+                ctx_wake.request_repaint();
+            });
+        if spawned.is_err() {
+            self.module_extract_busy = false;
+            self.module_extract_status = None;
+            self.module_op_rx = None;
+            self.module_status_banner = Some((false, "启动依赖提取线程失败".into()));
+        }
+    }
+
+    fn render_mirror_subpage(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
+        if paint_subpage_header(ui, width, "妙享桌面", "sub_back_mirror") {
+            self.settings_sub_page = SettingsSubPage::Main;
+            return;
+        }
+        self.refresh_module_states(false);
+        let status = self.cached_module_state(mi_core::modules::MODULE_ID_MIRROR);
+        ui.add_space(8.0);
+
+        match status {
+            mi_core::modules::ModuleStatus::NeedsOfficialDeps {
+                extractor_path,
+                manifest_path,
+                runtime_dir,
+                missing_count,
+                total_count,
+                ..
+            } => {
+                let frame = egui::Frame::NONE
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(egui::Margin::symmetric(16, 14));
+                frame.show(ui, |ui| {
+                    ui.set_width((width - 32.0).max(200.0));
+                    ui.label(
+                        RichText::new("自动配置妙享桌面")
+                            .size(14.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "当前缺少 {missing_count}/{total_count} 个小米官方组件。优先复用已有组件或本机安装包，缺失时自动从小米官网下载约 408 MB。"
+                        ))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                    if let Some(msg) = &self.module_extract_status {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(msg).size(11.2).color(BLUE_LINK));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let pick_btn = egui::Button::new(
+                            RichText::new("一键启用")
+                                .size(11.8)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(if self.module_extract_busy {
+                            Color32::from_rgb(180, 198, 224)
+                        } else {
+                            BLUE_LINK
+                        })
+                        .corner_radius(CornerRadius::same(8));
+                        if ui
+                            .add_enabled(!self.module_extract_busy, pick_btn)
+                            .clicked()
+                            && let Some(ext) = extractor_path.clone()
+                            {
+self.start_official_extract(
+                                ctx,
+                                ext,
+                                manifest_path.clone(),
+                                runtime_dir.clone(),
+                                None,
+                                false,
+                            );
+                        }
+                        if soft_button(ui, "模块管理", Vec2::new(78.0, 28.0)).clicked() {
+                            self.settings_sub_page = SettingsSubPage::Modules;
+                        }
+                    });
+                });
+                return;
+            }
+            mi_core::modules::ModuleStatus::Ready { .. } => {}
+            _ => {
+                self.settings_sub_page = SettingsSubPage::Main;
+                return;
+            }
+        }
+
+        let mut devices: Vec<_> = self
+            .devices
+            .iter()
+            .filter(|ep| !mi_core::config::is_pc_device_type(ep.device_type))
+            .cloned()
+            .collect();
+        devices.sort_by_key(|ep| !self.connected_peers.contains(&(ep.ip, ep.port)));
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("选择投屏设备")
+                    .strong()
+                    .size(13.5)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if soft_button(ui, "刷新扫描", Vec2::new(78.0, 28.0)).clicked()
+                    && let Some(d) = &self.daemon
+                {
+                    let _ = d.tx.try_send(DaemonCommand::RefreshDevices);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        if self.mirror_active {
+            let name = self.mirror_device_name.as_deref().unwrap_or("已连接设备");
+            let frame = egui::Frame::NONE
+                .fill(GREEN_BG)
+                .stroke(Stroke::new(1.0_f32, GREEN_BORDER))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(12, 8));
+            frame.show(ui, |ui| {
+                ui.set_width((width - 24.0).max(180.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("● 正在投屏：{name}（切换设备前请先结束）"))
+                            .size(12.0)
+                            .color(GREEN_TEXT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if soft_button(ui, "结束投屏", Vec2::new(78.0, 26.0)).clicked()
+                            && let Some(d) = &self.daemon
+                        {
+                            let _ = d.tx.try_send(DaemonCommand::StopMirror);
+                        }
+                    });
+                });
+            });
+        } else {
+            ui.label(
+                RichText::new("未连接设备请先点「连接」，连接后点击「开始投屏」。")
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            );
+        }
+        ui.add_space(8.0);
+
+        if devices.is_empty() {
+            ui.label(
+                RichText::new("未发现手机或平板，请确认设备在同一局域网。")
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+            return;
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("mirror_devices_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for ep in devices {
+                    let connected = self.connected_peers.contains(&(ep.ip, ep.port));
+                    let (row, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width().min(width), 58.0),
+                        Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(row, CornerRadius::same(12), CARD_BG);
+                    ui.painter().rect_stroke(
+                        row,
+                        CornerRadius::same(12),
+                        Stroke::new(1.0_f32, CARD_BORDER),
+                        StrokeKind::Inside,
+                    );
+                    let name_area =
+                        Rect::from_min_max(row.min, Pos2::new(row.right() - 106.0, row.bottom()));
+                    let painter = ui
+                        .painter()
+                        .with_clip_rect(name_area.intersect(ui.clip_rect()));
+                    painter.text(
+                        row.left_top() + Vec2::new(14.0, 20.0),
+                        Align2::LEFT_CENTER,
+                        &ep.name,
+                        FontId::proportional(13.0),
+                        TEXT_PRIMARY,
+                    );
+                    painter.text(
+                        row.left_top() + Vec2::new(14.0, 40.0),
+                        Align2::LEFT_CENTER,
+                        if connected { "已连接" } else { "已发现" },
+                        FontId::proportional(11.2),
+                        if connected { GREEN_TEXT } else { TEXT_MUTED },
+                    );
+                    if !self.mirror_active {
+                        let btn_rect = Rect::from_center_size(
+                            Pos2::new(row.right() - 54.0, row.center().y),
+                            Vec2::new(86.0, 30.0),
+                        );
+                        ui.push_id((ep.ip, ep.port), |ui| {
+                            let label = if connected { "开始投屏" } else { "连接" };
+                            if paint_soft_button(ui, btn_rect, label, "do_mirror_dev").clicked()
+                                && let Some(d) = &self.daemon
+                            {
+                                let cmd = if connected {
+                                    DaemonCommand::StartMirror(ep.clone())
+                                } else {
+                                    DaemonCommand::ConnectDevice(ep.clone())
+                                };
+                                let _ = d.tx.try_send(cmd);
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+    }
+
+    fn render_modules_subpage(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
+        if paint_subpage_header(ui, width, "扩展中心", "sub_back_modules") {
+            self.settings_sub_page = SettingsSubPage::Main;
+            return;
+        }
+        self.refresh_module_states(false);
+        ui.add_space(8.0);
+        let mut dirty = false;
+        let mut need_refresh_mods = false;
+        let mut need_reload_daemon = false;
+        let mut setup_mirror = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("modules_sub_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Card 1: Download source switcher + module list
+                let frame = egui::Frame::NONE
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(egui::Margin::symmetric(14, 12));
+                frame.show(ui, |ui| {
+                    ui.set_width((width - 28.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("可选扩展")
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let is_mirror =
+                                self.config.update_source == mi_core::UpdateSource::Mirror;
+                            let src_label = if is_mirror {
+                                "首选国内镜像 ⇄"
+                            } else {
+                                "首选 GitHub ⇄"
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(src_label).size(10.8).color(BLUE_LINK),
+                            )
+                            .fill(Color32::from_rgb(239, 245, 255))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(209, 226, 255)))
+                            .corner_radius(CornerRadius::same(8));
+                            if ui.add(btn).clicked() {
+                                self.config.update_source = if is_mirror {
+                                    mi_core::UpdateSource::GitHub
+                                } else {
+                                    mi_core::UpdateSource::Mirror
+                                };
+                                dirty = true;
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "优先使用内置包及本机组件，缺失时自动下载。妙享首次安装可能需从小米官网下载约 408 MB。",
+                        )
+                        .size(10.8)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+
+
+
+                    for spec in mi_core::modules::BUILTIN_MODULES {
+                        let state = self.cached_module_state(spec.id);
+                        let is_busy_this = self.module_op_id == Some(spec.id);
+                        let any_busy = self.module_op_id.is_some()
+                            || self.module_extract_busy
+                            || self.module_update_checking;
+                        let unsupported_os = spec.windows_only && !cfg!(target_os = "windows");
+
+                        let mod_frame = egui::Frame::NONE
+                            .fill(Color32::from_rgb(248, 250, 253))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(228, 234, 242)))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::symmetric(10, 8));
+                        mod_frame.show(ui, |ui| {
+                            ui.set_width((width - 50.0).max(180.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(spec.name)
+                                        .size(12.3)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (badge_text, badge_color) = if is_busy_this {
+                                        let pct = self
+                                            .module_op_progress
+                                            .filter(|p| p.total > 0)
+                                            .map(|p| ((p.downloaded * 100) / p.total).min(100))
+                                            .unwrap_or(0);
+                                        (format!("下载中 {pct}%"), BLUE_LINK)
+                                    } else {
+                                        match &state {
+                                            mi_core::modules::ModuleStatus::Ready {
+                                                version,
+                                                ..
+                                            } => (format!("已就绪 v{version}"), GREEN_TEXT),
+                                            mi_core::modules::ModuleStatus::NeedsOfficialDeps {
+                                                version,
+                                                ..
+                                            } => (format!("v{version} · 待启用"), AMBER),
+                                            mi_core::modules::ModuleStatus::Incompatible {
+                                                version,
+                                                ..
+                                            } => (format!("v{version} · 不兼容"), RED),
+                                            mi_core::modules::ModuleStatus::NotInstalled => {
+                                                let kb = spec.size_bytes as f64 / 1024.0;
+                                                let size_str = if kb >= 1024.0 {
+                                                    format!("{:.2} MB", kb / 1024.0)
+                                                } else {
+                                                    format!("{kb:.0} KB")
+                                                };
+                                                (format!("未安装 · {size_str}"), TEXT_MUTED)
+                                            }
+                                        }
+                                    };
+                                    ui.label(
+                                        RichText::new(badge_text).size(10.8).color(badge_color),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(spec.summary).size(10.8).color(TEXT_SECONDARY));
+                            if matches!(state, mi_core::modules::ModuleStatus::NotInstalled) {
+                                let size=spec.size_bytes as f64/1024.0;
+                                let route=if mi_core::modules::bundled_archive(spec).is_some(){"已内置模块包"}else{"需联网下载或导入 ZIP"};
+                                ui.label(RichText::new(format!("v{}  ·  {size:.0} KiB  ·  {route}",spec.version)).size(11.0).color(BLUE_LINK));
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  ·  需主程序 v{} 起",
+                                    spec.api_version, spec.min_host_version
+                                ))
+                                .size(10.3)
+                                .color(TEXT_MUTED),
+                            );
+
+                            if is_busy_this && let Some(prog) = self.module_op_progress {
+                                ui.add_space(5.0);
+                                let frac = if prog.total > 0 {
+                                    (prog.downloaded as f32 / prog.total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_height(6.0)
+                                        .fill(BLUE_LINK),
+                                );
+                            }
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if is_busy_this {
+                                    if soft_button(ui, "取消下载", Vec2::new(78.0, 26.0)).clicked()
+                                        && let Some(flag) = &self.module_op_cancel
+                                    {
+                                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                } else {
+                                    match &state {
+                                        mi_core::modules::ModuleStatus::NotInstalled => {
+                                            let btn_text = if unsupported_os {
+                                                "仅支持 Windows x64"
+                                             } else { "一键安装" };
+                                            let dl_btn = egui::Button::new(
+                                                RichText::new(btn_text)
+                                                    .size(11.2)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(if any_busy || unsupported_os {
+                                                Color32::from_rgb(180, 198, 224)
+                                            } else {
+                                                BLUE_LINK
+                                            })
+                                            .corner_radius(CornerRadius::same(8));
+                                            if ui
+                                                .add_enabled(!any_busy && !unsupported_os, dl_btn)
+                                                .clicked()
+                                            {
+                                                self.start_module_install(ctx, spec.id, None);
+                                            }
+                                        }
+                                        mi_core::modules::ModuleStatus::Ready {
+                                            managed,
+                                            can_rollback,
+                                            ..
+                                        }
+                                        | mi_core::modules::ModuleStatus::NeedsOfficialDeps {
+                                            managed,
+                                            can_rollback,
+                                            ..
+                                        }
+                                        | mi_core::modules::ModuleStatus::Incompatible {
+                                            managed,
+                                            can_rollback,
+                                            ..
+                                        } => {
+                                            if let Some(upd) = self
+                                                .module_update_available
+                                                .clone()
+                                                .filter(|u| u.module_id == spec.id)
+                                            {
+                                                let upd_btn = egui::Button::new(
+                                                    RichText::new(format!("更新至 v{}", upd.version))
+                                                        .size(11.2)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(BLUE_LINK)
+                                                .corner_radius(CornerRadius::same(8));
+                                                if ui.add_enabled(!any_busy, upd_btn).clicked() {
+                                                    self.module_update_available = None;
+                                                    self.start_module_install(
+                                                        ctx,
+                                                        spec.id,
+                                                        Some(upd),
+                                                    );
+                                                }
+                                            } else {
+                                                let chk_label = if self.module_update_checking {
+                                                    "检查中…"
+                                                } else {
+                                                    "检查更新"
+                                                };
+                                                if ui
+                                                    .add_enabled(
+                                                        !any_busy,
+                                                        egui::Button::new(
+                                                            RichText::new(chk_label)
+                                                                .size(11.0)
+                                                                .color(BLUE_LINK),
+                                                        )
+                                                        .fill(Color32::from_rgb(239, 245, 255))
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            Color32::from_rgb(209, 226, 255),
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(8)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.start_module_update_check(ctx, spec.id);
+                                                }
+                                            }
+
+                                            if *can_rollback
+                                                && ui
+                                                    .add_enabled(
+                                                        !any_busy,
+                                                        egui::Button::new(
+                                                            RichText::new("回退版本")
+                                                                .size(11.0)
+                                                                .color(TEXT_SECONDARY),
+                                                        )
+                                                        .fill(CARD_BG)
+                                                        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                                                        .corner_radius(CornerRadius::same(8)),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                if let Some(d) = &self.daemon {
+                                                    let _ = d.tx.try_send(DaemonCommand::StopMirror);
+                                                }
+                                                match mi_core::modules::rollback_module(spec.id) {
+                                                    Ok(v) => {
+                                                        self.module_status_banner = Some((
+                                                            true,
+                                                            format!("已回退至 v{v}"),
+                                                        ));
+                                                        need_refresh_mods = true;
+                                                        need_reload_daemon = true;
+                                                    }
+                                                    Err(e) => {
+                                                        self.module_status_banner = Some((
+                                                            false,
+                                                            format!("回退失败：{e:#}"),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+
+                                            if *managed
+                                                && ui
+                                                    .add_enabled(
+                                                        !any_busy,
+                                                        egui::Button::new(
+                                                            RichText::new("卸载")
+                                                                .size(11.0)
+                                                                .color(Color32::from_rgb(196, 56, 56)),
+                                                        )
+                                                        .fill(Color32::from_rgb(255, 245, 245))
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            Color32::from_rgb(245, 212, 212),
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(8)),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                if let Some(d) = &self.daemon {
+                                                    let _ =
+                                                        d.tx.try_send(DaemonCommand::StopMirror);
+                                                }
+                                                match mi_core::modules::uninstall_module(
+                                                    spec.id,
+                                                    self.module_remove_runtime_on_uninstall,
+                                                ) {
+                                                    Ok(()) => {
+                                                        self.module_status_banner = Some((
+                                                            true,
+                                                            format!("已卸载「{}」", spec.name),
+                                                        ));
+                                                        need_refresh_mods = true;
+                                                        need_reload_daemon = true;
+                                                    }
+                                                    Err(e) => {
+                                                        self.module_status_banner = Some((
+                                                            false,
+                                                            format!("卸载失败：{e:#}"),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Always offer offline local ZIP installation for Windows users
+                                    if !unsupported_os
+                                        && ui
+                                            .add_enabled(
+                                                !any_busy,
+                                                egui::Button::new(
+                                                    RichText::new("本地包安装…")
+                                                        .size(11.0)
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .fill(CARD_BG)
+                                                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                                                .corner_radius(CornerRadius::same(8)),
+                                            )
+                                            .clicked()
+                                        && let Some(zip) = rfd::FileDialog::new()
+                                            .add_filter("模块压缩包", &["zip"])
+                                            .pick_file()
+                                    {
+                                        if let Some(d) = &self.daemon {
+                                            let _ = d.tx.try_send(DaemonCommand::StopMirror);
+                                        }
+                                        match mi_core::modules::install_module_from_local_zip(
+                                            spec.id, &zip,
+                                        ) {
+                                            Ok(_) => {
+                                                self.module_status_banner = Some((
+                                                    true,
+                                                    format!("已从本地包安装「{}」", spec.name),
+                                                ));
+                                                need_refresh_mods = true;
+                                                setup_mirror =
+                                                    spec.id == mi_core::modules::MODULE_ID_MIRROR;
+                                                need_reload_daemon = !setup_mirror;
+                                            }
+                                            Err(e) => {
+                                                self.module_status_banner = Some((
+                                                    false,
+                                                    format!("本地包安装失败：{e:#}"),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            if matches!(
+                                state,
+                                mi_core::modules::ModuleStatus::Ready { managed: true, .. }
+                                    | mi_core::modules::ModuleStatus::NeedsOfficialDeps {
+                                        managed: true,
+                                        ..
+                                    }
+                            ) {
+                                ui.add_space(4.0);
+                                ui.checkbox(
+                                    &mut self.module_remove_runtime_on_uninstall,
+                                    RichText::new("卸载时一并清理已提取的官方运行依赖")
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+
+                            if let mi_core::modules::ModuleStatus::Incompatible { reason, .. } =
+                                &state
+                            {
+                                ui.add_space(3.0);
+                                ui.label(RichText::new(reason).size(10.8).color(RED));
+                            }
+                        });
+                    }
+
+                    if let Some((ok, msg)) = &self.module_status_banner {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(msg).size(11.0).color(if *ok {
+                            GREEN_TEXT
+                        } else {
+                            AMBER
+                        }));
+                    }
+                });
+
+                // Card 2: Local official dependency extraction & verification (only when mi-mirror installed)
+                let mirror_state = self.cached_module_state(mi_core::modules::MODULE_ID_MIRROR);
+                if let mi_core::modules::ModuleStatus::NeedsOfficialDeps {
+                    extractor_path,
+                    manifest_path,
+                    runtime_dir,
+                    ..
+                }
+                | mi_core::modules::ModuleStatus::Ready {
+                    extractor_path,
+                    manifest_path,
+                    runtime_dir,
+                    ..
+                } = &mirror_state
+                {
+                    let (summary_text, summary_color) = match &mirror_state {
+                        mi_core::modules::ModuleStatus::Ready { official_note, .. } => {
+                            (format!("● {official_note}"), GREEN_TEXT)
+                        }
+                        mi_core::modules::ModuleStatus::NeedsOfficialDeps {
+                            missing_count,
+                            total_count,
+                            ..
+                        } => (
+                            format!(
+                                "● 缺少 {missing_count}/{total_count} 项官方运行依赖，可自动补齐"
+                            ),
+                            AMBER,
+                        ),
+                        _ => (String::new(), TEXT_MUTED),
+                    };
+
+                    ui.add_space(8.0);
+                    let dep_frame = egui::Frame::NONE
+                        .fill(CARD_BG)
+                        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(egui::Margin::symmetric(14, 12));
+                    dep_frame.show(ui, |ui| {
+                        ui.set_width((width - 28.0).max(200.0));
+                        ui.label(
+                            RichText::new("妙享桌面运行环境")
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(summary_text).size(11.0).color(summary_color));
+                        ui.label(
+                            RichText::new(
+                                "优先复用本机文件，缺失时从小米官网下载约 408 MB。仅提取并校验，不运行安装程序。",
+                            )
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                        );
+                        if let Some(msg) = &self.module_extract_status {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(msg).size(11.0).color(BLUE_LINK));
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let can_extract = !self.module_extract_busy
+                                && self.module_op_id.is_none()
+                                && extractor_path.is_some();
+                            if ui
+                                .add_enabled(
+                                    can_extract,
+                                    egui::Button::new(
+                                        RichText::new("一键安装并启用")
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(if can_extract {
+                                        BLUE_LINK
+                                    } else {
+                                        Color32::from_rgb(180, 198, 224)
+                                    })
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                                && let Some(ext) = extractor_path.clone()
+                                {
+self.start_official_extract(
+                                    ctx,
+                                    ext,
+                                    manifest_path.clone(),
+                                    runtime_dir.clone(),
+                                    None,
+                                    false,
+                                );
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_extract,
+                                    egui::Button::new(
+                                        RichText::new("从已有目录导入…")
+                                            .size(11.0)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .fill(CARD_BG)
+                                    .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                                && let Some(ext) = extractor_path.clone()
+                                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                            {
+                                self.start_official_extract(
+                                    ctx,
+                                    ext,
+                                    manifest_path.clone(),
+                                    runtime_dir.clone(),
+                                    Some(dir),
+                                    false,
+                                );
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_extract,
+                                    egui::Button::new(
+                                        RichText::new("校验完整性")
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .fill(CARD_BG)
+                                    .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                                && let Some(ext) = extractor_path.clone()
+                            {
+                                self.start_official_extract(
+                                    ctx,
+                                    ext,
+                                    manifest_path.clone(),
+                                    runtime_dir.clone(),
+                                    None,
+                                    true,
+                                );
+                            }
+                            if runtime_dir.exists()
+                                && soft_button(ui, "打开目录", Vec2::new(72.0, 26.0)).clicked()
+                            {
+                                let _ = open::that(runtime_dir);
+                            }
+                        });
+                    });
+                }
+            });
+
+        if need_refresh_mods {
+            self.refresh_module_states(true);
+        }
+        if setup_mirror {
+            self.complete_mirror_setup(ctx);
+        } else if need_reload_daemon {
+            self.notify_daemon_reload_modules();
+        }
+        if dirty {
+            self.save_config(ctx);
+        }
     }
 
     fn render_lan_pc_subpage(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
@@ -3588,7 +4849,7 @@ impl MiApp {
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size(Vec2::new(372.0, 260.0))
+                .fixed_size(Vec2::new(444.0, 260.0))
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -3639,6 +4900,18 @@ impl MiApp {
                                     self.show_devices_modal = false;
                                     self.send_mode = SendUiMode::InApp;
                                     self.navigate(ctx, Screen::SendFiles, true);
+                                }
+                                let mirror_ready = matches!(
+                                    self.cached_module_state(mi_core::modules::MODULE_ID_MIRROR),
+                                    mi_core::modules::ModuleStatus::Ready { .. }
+                                );
+                                if mirror_ready
+                                    && !mi_core::config::is_pc_device_type(ep.device_type)
+                                    && soft_button(ui, "妙享桌面", Vec2::new(66.0, 24.0)).clicked()
+                                    && let Some(d) = &self.daemon
+                                {
+                                    self.show_devices_modal = false;
+                                    let _ = d.tx.try_send(DaemonCommand::StartMirror(ep.clone()));
                                 }
                             });
                         }
@@ -4125,6 +5398,98 @@ impl MiApp {
                 self.update_status_banner = None;
             } else {
                 ctx.request_repaint_after(expires_at.saturating_duration_since(now));
+            }
+        }
+
+        if let Some(rx) = self.module_op_rx.as_ref() {
+            let mut finished_install = None;
+            let mut finished_update = None;
+            let mut finished_extract = None;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    ModuleOpEvent::Progress(p) => {
+                        self.module_op_progress = Some(p);
+                    }
+                    ModuleOpEvent::Done { id, result } => {
+                        finished_install = Some((id, result));
+                    }
+                    ModuleOpEvent::UpdateChecked { id, result } => {
+                        finished_update = Some((id, result));
+                    }
+                    ModuleOpEvent::ExtractProgress(msg) => {
+                        self.module_extract_status = Some(msg);
+                    }
+                    ModuleOpEvent::ExtractDone(result) => {
+                        finished_extract = Some(result);
+                    }
+                }
+            }
+            if let Some((id, result)) = finished_install {
+                self.module_op_id = None;
+                self.module_op_progress = None;
+                self.module_op_cancel = None;
+                self.module_op_rx = None;
+                let mod_name = mi_core::modules::find_module(id)
+                    .map(|m| m.name)
+                    .unwrap_or(id);
+                match result {
+                    Ok(entry) => {
+                        self.refresh_module_states(true);
+                        if id == mi_core::modules::MODULE_ID_MIRROR {
+                            self.complete_mirror_setup(ctx);
+                        } else {
+                            self.notify_daemon_reload_modules();
+                            self.push_log(format!(
+                                "模块「{mod_name}」安装完成：{}",
+                                entry.display()
+                            ));
+                            self.module_status_banner =
+                                Some((true, format!("模块「{mod_name}」已安装并校验通过")));
+                        }
+                    }
+                    Err(err) => {
+                        self.refresh_module_states(true);
+                        self.push_log(format!("模块「{mod_name}」安装失败：{err}"));
+                        self.module_status_banner = Some((false, format!("安装失败：{err}")));
+                    }
+                }
+            } else if let Some((_id, result)) = finished_update {
+                self.module_update_checking = false;
+                self.module_op_rx = None;
+                match result {
+                    Ok(mi_core::modules::ModuleUpdateCheck::UpToDate { current }) => {
+                        self.module_update_available = None;
+                        self.module_status_banner =
+                            Some((true, format!("模块已是最新版本（v{current}）")));
+                    }
+                    Ok(mi_core::modules::ModuleUpdateCheck::UpdateAvailable(info)) => {
+                        let msg = format!(
+                            "发现新版本 v{}，点击「更新至 v{}」即可升级",
+                            info.version, info.version
+                        );
+                        self.module_update_available = Some(info);
+                        self.module_status_banner = Some((true, msg));
+                    }
+                    Err(err) => {
+                        self.module_status_banner = Some((false, format!("检查更新失败：{err}")));
+                    }
+                }
+            } else if let Some(result) = finished_extract {
+                self.module_extract_busy = false;
+                self.module_op_rx = None;
+                match result {
+                    Ok(msg) => {
+                        self.module_extract_status = Some(msg.clone());
+                        self.module_status_banner = Some((true, msg));
+                        self.refresh_module_states(true);
+                        self.notify_daemon_reload_modules();
+                    }
+                    Err(err) => {
+                        self.module_extract_status = Some(format!("提取/校验失败：{err}"));
+                        self.module_status_banner = Some((false, format!("提取/校验失败：{err}")));
+                        self.refresh_module_states(true);
+                    }
+                }
             }
         }
 
@@ -5464,6 +6829,72 @@ fn paint_tray_mode_row(ui: &mut egui::Ui, row: Rect, pad: f32, mode: &mut TrayOp
         },
     );
     changed
+}
+
+fn settings_group(ui: &mut egui::Ui, width: f32, title: &str, default_open: bool) -> bool {
+    let id = ui.make_persistent_id(("settings_group", title));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(default_open);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 31.0), Sense::click());
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    ui.painter().text(
+        Pos2::new(r.left() + 6.0, r.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(13.0),
+        TEXT_PRIMARY,
+    );
+    let pos = Pos2::new(r.right() - 16.0, r.center().y);
+    let dir = if open { 1.0 } else { -1.0 };
+    ui.painter().line_segment(
+        [
+            pos + Vec2::new(-4.0, -dir * 2.0),
+            pos + Vec2::new(0.0, dir * 2.0),
+        ],
+        Stroke::new(1.5_f32, TEXT_MUTED),
+    );
+    ui.painter().line_segment(
+        [
+            pos + Vec2::new(0.0, dir * 2.0),
+            pos + Vec2::new(4.0, -dir * 2.0),
+        ],
+        Stroke::new(1.5_f32, TEXT_MUTED),
+    );
+    open
+}
+fn group_rows(ui: &mut egui::Ui, width: f32, count: usize) -> impl Fn(usize) -> Rect + use<> {
+    let (card, _) =
+        ui.allocate_exact_size(Vec2::new(width, 42.0 * count as f32 + 4.0), Sense::hover());
+    ui.painter()
+        .rect_filled(card, CornerRadius::same(14), CARD_BG);
+    ui.painter().rect_stroke(
+        card,
+        CornerRadius::same(14),
+        Stroke::new(1.0_f32, CARD_BORDER),
+        StrokeKind::Inside,
+    );
+    let row = move |i: usize| {
+        Rect::from_min_size(
+            card.min + Vec2::new(0.0, 2.0 + i as f32 * 42.0),
+            Vec2::new(width, 42.0),
+        )
+    };
+    for i in 1..count {
+        let r = row(i);
+        ui.painter().line_segment(
+            [
+                r.left_top() + Vec2::new(14.0, 0.0),
+                r.right_top() - Vec2::new(14.0, 0.0),
+            ],
+            Stroke::new(1.0_f32, DIVIDER),
+        );
+    }
+    row
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6856,12 +8287,12 @@ malformed-line
             wrap_orb_name_two_lines("Xiaomi 14", 16),
             ("Xiaomi 14".into(), None)
         );
-        let (l1, l2) = wrap_orb_name_two_lines("今川金的Xiaomi 17 Pro", 16);
-        assert_eq!(l1, "今川金的Xiaomi");
+        let (l1, l2) = wrap_orb_name_two_lines("示例者的Xiaomi 17 Pro", 16);
+        assert_eq!(l1, "示例者的Xiaomi");
         assert_eq!(l2.as_deref(), Some("17 Pro"));
 
-        let (p1, p2) = wrap_orb_name_two_lines("皎月云间梦的平板7S Pro", 16);
-        assert_eq!(p1, "皎月云间梦的平板");
+        let (p1, p2) = wrap_orb_name_two_lines("示例用户我的平板7S Pro", 16);
+        assert_eq!(p1, "示例用户我的平板");
         assert_eq!(p2.as_deref(), Some("7S Pro"));
 
         let (_, overflow) = wrap_orb_name_two_lines("这是一台非常非常非常非常长的设备名称测试", 16);

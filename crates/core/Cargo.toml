@@ -17,6 +17,7 @@ bytes.workspace = true
 der.workspace = true
 directories.workspace = true
 ecdsa.workspace = true
+flate2 = "1"
 hex.workspace = true
 hkdf.workspace = true
 if-addrs.workspace = true

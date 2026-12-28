@@ -653,6 +653,26 @@ impl Session {
             .await?;
         Ok(())
     }
+    /// Advertise service withdrawal while Networking is still usable before closing on logout.
+    pub async fn close_for_logout(&self) -> Result<()> {
+        let (reply, wait) = oneshot::channel();
+        let withdraw = async {
+            self.inner
+                .commands
+                .send(Command::WithdrawForLogout(reply))
+                .await
+                .context("session already closed")?;
+            wait.await.context("withdraw interrupted")?
+        };
+        match tokio::time::timeout(Duration::from_millis(500), withdraw).await {
+            Ok(Ok(())) => {
+                tracing::info!("[logout] empty service list queued");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            failure => tracing::warn!("[logout] service withdrawal failed: {failure:?}"),
+        }
+        self.close().await
+    }
     pub async fn close(&self) -> Result<()> {
         let _closing = self.inner.close.lock().await;
         let (reply, wait) = oneshot::channel();

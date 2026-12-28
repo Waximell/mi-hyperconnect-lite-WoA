@@ -121,8 +121,44 @@ pub struct FirewallInspection {
 }
 
 #[cfg(windows)]
+fn expand_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ExpandEnvironmentStringsW(lp_src: *const u16, lp_dst: *mut u16, n_size: u32) -> u32;
+    }
+    let wide: Vec<u16> = OsStr::new(raw)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: First call queries required buffer size in UTF-16 code units.
+    let needed = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > 32_768 {
+        return raw.to_owned();
+    }
+    let mut buf = vec![0u16; needed as usize];
+    // SAFETY: `buf` has capacity `needed` UTF-16 code units.
+    let written = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written > needed {
+        return raw.to_owned();
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+#[cfg(windows)]
 fn normalize_fw_app_path(raw: &str) -> String {
-    strip_verbatim_prefix(raw.trim()).to_ascii_lowercase()
+    let trimmed = raw.trim().trim_matches('"');
+    let expanded = expand_env_vars(trimmed);
+    let stripped = strip_verbatim_prefix(&expanded);
+    let resolved = std::fs::canonicalize(&stripped)
+        .map(|p| strip_verbatim_prefix(&p.to_string_lossy()))
+        .unwrap_or(stripped);
+    resolved.replace('/', "\\").to_ascii_lowercase()
 }
 
 /// Enumerates Windows Firewall rules via `INetFwRules::_NewEnum` to inspect active inbound
@@ -138,7 +174,7 @@ fn inspect_rules_for_exe(
             NetworkManagement::WindowsFirewall::{
                 INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_RULE_DIR_IN,
             },
-            System::Ole::IEnumVARIANT,
+            System::{Com::IDispatch, Ole::IEnumVARIANT},
         },
         core::{IUnknown, Interface, VARIANT},
     };
@@ -164,10 +200,13 @@ fn inspect_rules_for_exe(
         if hr.is_err() || fetched == 0 {
             break;
         }
-        let Ok(item_unk) = IUnknown::try_from(&batch[0]) else {
-            continue;
-        };
-        let Ok(rule) = item_unk.cast::<INetFwRule>() else {
+        // `INetFwRules::_NewEnum` yields `VT_DISPATCH` variants (Automation collection);
+        // `IUnknown::try_from` only matches `VT_UNKNOWN` in `windows 0.58`, so extract
+        // `IDispatch` first and fall back to `IUnknown` (Issue #36).
+        let rule = IDispatch::try_from(&batch[0])
+            .and_then(|disp| disp.cast::<INetFwRule>())
+            .or_else(|_| IUnknown::try_from(&batch[0]).and_then(|u| u.cast::<INetFwRule>()));
+        let Ok(rule) = rule else {
             continue;
         };
         // SAFETY: `rule` is a valid `INetFwRule` COM pointer extracted from the enumerator.
@@ -506,8 +545,8 @@ mod tests {
     #[test]
     fn strip_verbatim_prefix_handles_drive_and_unc() {
         assert_eq!(
-            strip_verbatim_prefix(r"\\?\E:\mi-hyperconnect-rs\mi-hyperconnect.exe"),
-            r"E:\mi-hyperconnect-rs\mi-hyperconnect.exe"
+            strip_verbatim_prefix(r"\\?\C:\Apps\mi-hyperconnect\mi-hyperconnect.exe"),
+            r"C:\Apps\mi-hyperconnect\mi-hyperconnect.exe"
         );
         assert_eq!(
             strip_verbatim_prefix(r"\\?\UNC\server\share\mi-hyperconnect.exe"),
@@ -564,5 +603,25 @@ mod tests {
             "--configure-firewall --configure-firewall-err \"C:\\Users\\Test User\\Temp\\mi-hc-fw.txt\""
         );
         assert_eq!(format_elevated_args(None), "--configure-firewall");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_fw_app_path_expands_env_and_strips_quotes() {
+        let win_dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let expected = format!("{}\\explorer.exe", win_dir.to_ascii_lowercase());
+        assert_eq!(
+            normalize_fw_app_path("\"%SystemRoot%\\explorer.exe\""),
+            expected
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inspect_windows_firewall_rules_enumerates_vt_dispatch_items() {
+        // Live Windows COM smoke test: verifies `INetFwPolicy2` + `IDispatch`
+        // enumeration succeeds without panicking or erroring.
+        let insp = inspect_windows_firewall_rules();
+        assert!(insp.is_some());
     }
 }

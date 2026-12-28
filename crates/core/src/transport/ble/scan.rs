@@ -322,15 +322,15 @@ mod tests {
     fn encode_lyra_advertisement_roundtrips_and_truncates_utf8() {
         let uid = "1234567890";
         let adv_id = stable_advertising_id(uid);
-        let payload = encode_lyra_advertisement(0x0309, 4, adv_id, uid, "今川金的电脑PC", 24);
+        let payload = encode_lyra_advertisement(0x0309, 4, adv_id, uid, "示例者的电脑PC", 24);
         assert!(payload.len() <= 24, "len={}", payload.len());
         let parsed = BleAdvertisement::parse(&payload, account_filter_bytes(uid)).unwrap();
         assert_eq!(parsed.flags, 0x0309);
         assert_eq!(parsed.device_type, 4);
         assert_eq!(parsed.advertising_id, adv_id);
         assert_eq!(parsed.same_account, Some(true));
-        // "今川金的" is 12 bytes, "电" would push it to 15 bytes (> 14 max)
-        assert_eq!(parsed.name.as_deref(), Some("今川金的"));
+        // "示例者的" is 12 bytes, "电" would push it to 15 bytes (> 14 max)
+        assert_eq!(parsed.name.as_deref(), Some("示例者的"));
         let mismatch = BleAdvertisement::parse(&payload, [0x00, 0x01]).unwrap();
         assert_eq!(mismatch.same_account, Some(false));
     }

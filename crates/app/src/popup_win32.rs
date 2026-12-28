@@ -2588,9 +2588,9 @@ pub fn make_confirm_offer_fn(popup: PopupSender) -> crate::daemon::PeerConfirmOf
 mod tests {
     #[test]
     fn split_transfer_direction_separates_badge_and_peer() {
-        let (b, p) = super::imp::split_transfer_direction("发送 → 今川金的Xiaomi 17 Pro");
+        let (b, p) = super::imp::split_transfer_direction("发送 → 示例的Xiaomi 17 Pro");
         assert_eq!(b, "发送");
-        assert_eq!(p, "→ 今川金的Xiaomi 17 Pro");
+        assert_eq!(p, "→ 示例的Xiaomi 17 Pro");
 
         let (b, p) = super::imp::split_transfer_direction("来自 Xiaomi Pad 7");
         assert_eq!(b, "接收");

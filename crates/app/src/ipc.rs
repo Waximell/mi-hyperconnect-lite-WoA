@@ -207,6 +207,8 @@ pub struct DaemonSnapshot {
     pub session_state: String,
     pub lan_pc_listening_port: Option<u16>,
     pub lan_pc_advertising: bool,
+    pub mirror_active: bool,
+    pub mirror_device_name: Option<String>,
     pub logs: std::collections::VecDeque<String>,
 }
 
@@ -223,6 +225,13 @@ impl DaemonSnapshot {
             } => {
                 self.lan_pc_listening_port = *listening_port;
                 self.lan_pc_advertising = *advertising;
+            }
+            DaemonEvent::MirrorStateChanged {
+                active,
+                device_name,
+            } => {
+                self.mirror_active = *active;
+                self.mirror_device_name = device_name.clone();
             }
             DaemonEvent::Log(l) => {
                 self.logs.push_back(l.clone());
@@ -242,6 +251,10 @@ impl DaemonSnapshot {
             DaemonEvent::LanPcStatus {
                 listening_port: self.lan_pc_listening_port,
                 advertising: self.lan_pc_advertising,
+            },
+            DaemonEvent::MirrorStateChanged {
+                active: self.mirror_active,
+                device_name: self.mirror_device_name.clone(),
             },
         ];
         if !self.session_state.is_empty() {

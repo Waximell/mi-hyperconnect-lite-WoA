@@ -51,9 +51,10 @@ pub(super) fn is_valid_plaintext_peer_port_response(
 
 /// Some HyperOS models (e.g. REDMI K90 / K90 Ultra) send inbound SDK control
 /// `PeerPortRequest` frames with header `encrypted=false` after account
-/// authentication completed (which `v2.3.0` began dropping unconditionally).
-/// Allow that exact control frame ONLY when authenticated, inbound, not
-/// `NETWORKING`, carrying a 32-byte key, and matching `expected_full` (or 0).
+/// authentication completed (Issue #20). Note that the protobuf `full` field
+/// inside `PeerPortRequest` may carry the peer's own non-zero ID rather than
+/// our logical `expected_full`, so we validate frame kind, post-auth state,
+/// inbound direction, non-`NETWORKING` service, `kind == 2`, and 32-byte key.
 /// When `c.sdk_port` is already assigned from an authenticated `quick_peer_port`,
 /// `respond_peer_port` only reuses the existing port and, for a plaintext repeat
 /// request like this one, never replaces the authenticated `trans_key` (only an
@@ -63,7 +64,6 @@ pub(super) fn is_valid_plaintext_peer_port_request(
     auth_complete: bool,
     outgoing: bool,
     service: &str,
-    expected_full: u32,
 ) -> bool {
     !frame.encrypted
         && frame.kind == DataKind::Sdk
@@ -73,9 +73,9 @@ pub(super) fn is_valid_plaintext_peer_port_request(
         && matches!(
             ChannelControl::decode(frame.payload.as_slice()),
             Ok(ChannelControl {
-                body: ChannelBody::PeerPortRequest { full, key, .. },
-                ..
-            }) if key.len() == 32 && (full == 0 || full == expected_full as u64)
+                kind: 2,
+                body: ChannelBody::PeerPortRequest { key, .. },
+            }) if key.len() == 32
         )
 }
 
@@ -228,7 +228,6 @@ impl PhysicalActor {
                 candidate.auth.complete(),
                 candidate.outgoing,
                 &candidate.service,
-                full,
             ) {
                 tracing::debug!(
                     target: "session",
@@ -731,41 +730,42 @@ mod tests {
         let resp_frame = sdk_frame(false, DataKind::Sdk, resp_payload);
 
         let svc = "pcmanager:universalClipboard";
+        assert!(is_valid_plaintext_peer_port_request(&ok, true, false, svc));
         assert!(is_valid_plaintext_peer_port_request(
-            &ok, true, false, svc, 777
+            &ok_zero, true, false, svc
         ));
+        // HyperOS phones (Issue #20) populate PeerPortRequest.full with the peer's
+        // own non-zero ID; post-auth inbound requests with a 32-byte key must pass.
+        let peer_full = sdk_frame(
+            false,
+            DataKind::Sdk,
+            ChannelControl::peer_port_request(222, 0xDEAD_BEEF, vec![2; 32]).encode(),
+        );
         assert!(is_valid_plaintext_peer_port_request(
-            &ok_zero, true, false, svc, 777
+            &peer_full, true, false, svc
         ));
-        // Wrong full, pre-auth, outgoing, NETWORKING, short key, or response body
+        // Pre-auth, outgoing, NETWORKING, short key, wrong kind, or response body
         assert!(!is_valid_plaintext_peer_port_request(
-            &ok, true, false, svc, 999
+            &ok, false, false, svc
         ));
-        assert!(!is_valid_plaintext_peer_port_request(
-            &ok, false, false, svc, 777
-        ));
-        assert!(!is_valid_plaintext_peer_port_request(
-            &ok, true, true, svc, 777
-        ));
+        assert!(!is_valid_plaintext_peer_port_request(&ok, true, true, svc));
         assert!(!is_valid_plaintext_peer_port_request(
             &ok,
             true,
             false,
-            super::NETWORKING,
-            777
+            super::NETWORKING
         ));
         assert!(!is_valid_plaintext_peer_port_request(
-            &bad_key, true, false, svc, 777
+            &bad_key, true, false, svc
         ));
         assert!(!is_valid_plaintext_peer_port_request(
-            &net_kind, true, false, svc, 777
+            &net_kind, true, false, svc
         ));
         assert!(!is_valid_plaintext_peer_port_request(
             &resp_frame,
             true,
             false,
-            svc,
-            777
+            svc
         ));
     }
 }

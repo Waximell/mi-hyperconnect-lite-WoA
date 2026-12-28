@@ -73,6 +73,9 @@ impl Default for ConnectOptions {
             device_name: crate::DEFAULT_DEVICE_NAME.into(),
             market_name: None,
             capabilities: CastCapabilities {
+                handoff_status: Some(true),
+                desktop_status: Some(true),
+                support_common_pc: Some(true),
                 support_text_paste: Some(false),
                 ..Default::default()
             },
@@ -268,6 +271,7 @@ enum Command {
     RetrySdk {
         full: u32,
     },
+    WithdrawForLogout(oneshot::Sender<Result<()>>),
     Close(oneshot::Sender<Result<()>>),
 }
 enum MediaCommand {
