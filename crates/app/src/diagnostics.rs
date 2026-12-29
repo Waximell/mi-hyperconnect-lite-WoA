@@ -1020,6 +1020,10 @@ pub fn analyze_log_text(
     let mut ev_net = String::new();
     let mut ev_disc = String::new();
 
+    let mut failure_evidence = String::new();
+    let mut association = [0usize; 4];
+    let mut closed_tasks = 0;
+    let mut closed_evidence = String::new();
     for line in text.lines() {
         stats.lines_scanned += 1;
         if line.contains("instant device discovered") || line.contains("发现设备：") {
@@ -1038,6 +1042,13 @@ pub fn analyze_log_text(
             || line.contains("接收失败：")
         {
             stats.transfers_failed += 1;
+            failure_evidence = clip_line(line);
+            if line.contains("[mishare] task failed:")
+                && line.contains("phone closed service channel")
+            {
+                closed_tasks += 1;
+                closed_evidence = clip_line(line);
+            }
         }
         // Clipboard sync lines emitted by daemon.rs (one count per line, so a line
         // matching several patterns is never double-counted):
@@ -1099,6 +1110,23 @@ pub fn analyze_log_text(
             rejected += 1;
             ev_reject = clip_line(line);
         }
+        if line.contains("[session] SDK association timeout ") {
+            let count = |prefix: &str| {
+                line.split_whitespace()
+                    .find_map(|t| t.strip_prefix(prefix)?.parse::<u32>().ok())
+                    .unwrap_or(0)
+            };
+            let stage = if count("accepted_udp=") > 0 {
+                3
+            } else if count("unexpected_udp=") > 0 {
+                2
+            } else if count("malformed_udp=") > 0 {
+                1
+            } else {
+                0
+            };
+            association[stage] += 1;
+        }
         if line.contains("NetworkChanged") || line.contains("检测到网络变更") {
             net_changes += 1;
             ev_net = clip_line(line);
@@ -1118,6 +1146,16 @@ pub fn analyze_log_text(
     }
 
     let mut issues = extra_issues;
+    if closed_tasks > 0 {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Error,
+            title: "传输失败：手机关闭了服务通道".into(),
+            count: closed_tasks,
+            evidence: closed_evidence,
+            cause: "任务完成前对端已关闭通道，仅凭此记录无法确定原因。".into(),
+            suggestion: "请保持手机解锁并开启小米互传，重试发送小文件。若仍无弹窗，请反馈手机型号、系统版本及失败时间。".into(),
+        });
+    }
 
     if stats.code_36018_count > 0 {
         issues.push(DiagnosticIssue {
@@ -1171,6 +1209,56 @@ pub fn analyze_log_text(
             evidence: ev_reject,
             cause: "对端可能未开启互传/剪贴板开关，或主动取消了本次接收。".into(),
             suggestion: "检查手机/平板系统设置中的「小米互传」与「跨设备剪贴板」开关。".into(),
+        });
+    }
+    for (idx, (title, reason)) in [
+        (
+            "未收到 UDP 数据",
+            "协商窗口内没有收到数据包，需核对手机是否发包、网络隔离和防火墙。",
+        ),
+        (
+            "收到的 UDP 数据无法解析",
+            "收到数据但传输层无法解析，需核对对端版本和网络路径。",
+        ),
+        (
+            "UDP 来源与预期不符",
+            "请核对多网卡、热点切换与代理路由，来源校验仍然生效。",
+        ),
+        (
+            "已收到 UDP，但关联未完成",
+            "已收到传输层可解析的数据，请核对双方版本和会话切换时间。",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if association[idx] > 0 {
+            issues.push(DiagnosticIssue {
+                severity: Severity::Warn,
+                title: format!("媒体通道超时：{title}"),
+                count: association[idx],
+                evidence: String::new(),
+                cause: reason.into(),
+                suggestion: "在同一网络重试，并记录传输方向及高速传输开关状态。".into(),
+            });
+        }
+    }
+    if stats.transfers_failed > 0
+        && association == [0; 4]
+        && closed_tasks == 0
+        && stats.code_36018_count == 0
+        && tcp_rx_timeouts == 0
+        && tcp_tx_timeouts == 0
+        && auth_errs == 0
+        && rejected == 0
+    {
+        issues.push(DiagnosticIssue {
+            severity: Severity::Warn,
+            title: "发现传输失败记录，原因待确认".into(),
+            count: stats.transfers_failed,
+            evidence: failure_evidence,
+            cause: "未匹配已知故障。同一次失败可能产生多条日志。".into(),
+            suggestion: "请在同一局域网内分别试发一个小文件，并记录失败方向和时间。".into(),
         });
     }
     if mdns_empty > 0 && stats.discovered_events == 0 {
@@ -1604,6 +1692,45 @@ pub fn demo_report() -> DiagnosticReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn association_timeout_distinguishes_network_stages() {
+        let log = "[session] SDK association timeout accepted_udp=0 malformed_udp=0 unexpected_udp=0\n[session] SDK association timeout accepted_udp=2 malformed_udp=1 unexpected_udp=9";
+        let report = analyze_log_text(log, "daemon.log".into(), 100, vec![], vec![]);
+        assert!(report.issues.iter().any(|i| i.title.contains("未收到 UDP")));
+        assert!(report.issues.iter().any(|i| i.title.contains("关联未完成")));
+        assert_eq!(report.issues.len(), 2);
+    }
+
+    #[test]
+    fn unknown_transfer_failure_survives_network_warnings() {
+        let report = analyze_log_text(
+            "NetworkChanged\nNetworkChanged\n[mishare] task failed: unknown",
+            "daemon.log".into(),
+            100,
+            vec![],
+            vec![],
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.title.contains("原因待确认") && i.count == 1)
+        );
+    }
+
+    #[test]
+    fn phone_close_only_counts_failed_tasks() {
+        let log = "INFO phone closed service channel\nWARN [mishare] task failed: phone closed service channel";
+        let report = analyze_log_text(log, "daemon.log".into(), 100, vec![], vec![]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.title.contains("手机关闭") && i.count == 1)
+        );
+        assert!(!report.to_feedback_markdown().contains("未在近期日志"));
+    }
 
     #[test]
     fn detects_36018_timeouts_and_success_counts() {

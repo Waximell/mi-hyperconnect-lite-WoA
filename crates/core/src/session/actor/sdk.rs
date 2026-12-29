@@ -677,17 +677,29 @@ impl MediaActor {
         let mut buffer = vec![0; 65535];
         let mut transient_recv_errors: u32 = 0;
         let mut dropped_udp: u32 = 0;
+        let mut accepted_udp = 0u32;
         let mut dropped_unexpected_source: u32 = 0;
         let mut next_kcp_tick: Option<tokio::time::Instant> = None;
         loop {
             if !self.associated && Instant::now() >= self.associate_deadline {
                 self.ready_channel.take();
+                tracing::warn!(target:"session",
+                    "[session] SDK association timeout full={} service={} accepted_udp={accepted_udp} malformed_udp={dropped_udp} unexpected_udp={dropped_unexpected_source}",
+                    self.full,self.service);
+                if accepted_udp > 0 {
+                    anyhow::bail!(
+                        "SDK media association timed out (UDP received, association incomplete)"
+                    );
+                }
                 if dropped_unexpected_source > 0 {
                     anyhow::bail!(
                         "SDK media association timed out (dropped {dropped_unexpected_source} UDP packets from unexpected source IP; check proxy/multi-NIC routing)"
                     );
                 }
-                anyhow::bail!("SDK media association timed out");
+                if dropped_udp > 0 {
+                    anyhow::bail!("SDK media association timed out (malformed UDP only)");
+                }
+                anyhow::bail!("SDK media association timed out (no UDP received)");
             }
             let now_ms = self.started.elapsed().as_millis() as u32;
             let backpressured = self.kcp.wait_snd() >= MAX_KCP_WAIT_SND;
@@ -863,6 +875,7 @@ impl MediaActor {
                         }
                         continue;
                     }
+                    accepted_udp = accepted_udp.saturating_add(1);
                     // Record as candidate until an authenticated/verified SDK frame arrives,
                     // preventing unauthenticated local KCP_CONV spoof packets from locking `self.peer` (FA-M2).
                     if self.peer.is_none() {

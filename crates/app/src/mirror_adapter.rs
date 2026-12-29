@@ -38,6 +38,7 @@ pub enum MirrorInputEvent {
     Text(String),
     Volume(u32),
     FirstFrame(u32, u32),
+    ScreenBusy(bool),
     WindowClosed,
 }
 
@@ -155,7 +156,14 @@ impl Drop for WinJobObject {
 }
 
 async fn read_json_line<T: serde::de::DeserializeOwned>(r: &mut BufReader<TcpStream>) -> Result<T> {
-    let mut data = Vec::new();
+    read_buffered_line(r, &mut Vec::new()).await
+}
+
+// A concurrent host update may cancel the read after consume(). Retain that prefix.
+async fn read_buffered_line<T: serde::de::DeserializeOwned>(
+    r: &mut BufReader<TcpStream>,
+    data: &mut Vec<u8>,
+) -> Result<T> {
     loop {
         let b = r.fill_buf().await?;
         ensure!(!b.is_empty(), "plugin disconnected");
@@ -165,7 +173,9 @@ async fn read_json_line<T: serde::de::DeserializeOwned>(r: &mut BufReader<TcpStr
         data.extend_from_slice(&b[..n]);
         r.consume(n);
         if end.is_some() {
-            return Ok(serde_json::from_slice(&data)?);
+            let parsed = serde_json::from_slice(data)?;
+            data.clear();
+            return Ok(parsed);
         }
     }
 }
@@ -220,6 +230,13 @@ async fn auth_plugin(s: &mut BufReader<TcpStream>, token: &str) -> Result<()> {
 
 fn map_plugin_command(cmd: Msg, sid: u64, scid: u32) -> Option<MirrorInputEvent> {
     match cmd {
+        Msg::ScreenBusy {
+            session_id,
+            screen_id,
+            client_active,
+        } if (session_id, screen_id) == (sid, scid) => {
+            Some(MirrorInputEvent::ScreenBusy(client_active))
+        }
         Msg::OfficialInput {
             session_id,
             screen_id,
@@ -277,6 +294,19 @@ fn map_plugin_command(cmd: Msg, sid: u64, scid: u32) -> Option<MirrorInputEvent>
     }
 }
 
+#[derive(Debug)]
+pub struct ScreenBusy(pub bool);
+impl std::fmt::Display for ScreenBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0 {
+            "另一个投屏窗口正在使用妙享桌面，请关闭后重试。"
+        } else {
+            "投屏通道被占用或无权访问，请退出其他小米互联程序后重试。"
+        })
+    }
+}
+impl std::error::Error for ScreenBusy {}
+
 pub async fn run_plugin(
     cfg: WfdSinkConfig,
     launch: PluginLaunchConfig,
@@ -311,6 +341,13 @@ pub async fn run_plugin(
         .arg(&launch.runtime_dir)
         .arg("--log-dir")
         .arg(&launch.log_dir)
+        .env(
+            "MI_MIRROR_MOUSE",
+            mi_core::AppConfig::load()
+                .mirror_mouse
+                .map(|v| v.to_string())
+                .join(","),
+        )
         .env("MI_MIRROR_IPC_TOKEN", &token);
     #[cfg(windows)]
     {
@@ -368,6 +405,7 @@ pub async fn run_plugin(
     )
     .await?;
 
+    let mut pending_input = Vec::new();
     loop {
         tokio::select! {
             biased;
@@ -388,32 +426,36 @@ pub async fn run_plugin(
             Some(ev) = host_events_rx.recv() => {
                 if let Err(err) = write_json_line(&mut s, ev).await {
                     tracing::warn!("[mirror-adapter] failed to forward host event: {err:#}");
-                    let _ = input_tx.send(MirrorInputEvent::WindowClosed).await;
                     child.shutdown_gracefully(Duration::from_millis(500)).await;
                     bail!("plugin host event write failed: {err}");
                 }
             }
-            msg = read_json_line::<Msg>(&mut s) => {
+            msg = read_buffered_line::<Msg>(&mut s, &mut pending_input) => {
                 let cmd = match msg {
                     Ok(m) => m,
                     Err(e) => {
-                        let _ = input_tx.send(MirrorInputEvent::WindowClosed).await;
                         child.shutdown_gracefully(Duration::from_millis(500)).await;
                         bail!("plugin IPC: {e}");
                     }
                 };
                 if let Some(event) = map_plugin_command(cmd, launch.session_id, launch.screen_id) {
-                    let closing = matches!(event, MirrorInputEvent::WindowClosed);
+                    if let MirrorInputEvent::ScreenBusy(active) = event {
+                        // Exit through the generation-aware completion channel.
+                        child.shutdown_gracefully(Duration::from_millis(500)).await;
+                        return Err(ScreenBusy(active).into());
+                    }
+                    // The caller signals completion with a generation ID. A shared
+                    // untagged close from a previous plugin must not stop its replacement.
+                    if matches!(event, MirrorInputEvent::WindowClosed) {
+                        child.shutdown_gracefully(Duration::from_millis(800)).await;
+                        return Ok(());
+                    }
                     tokio::select! {
                         _ = cancel.changed() => {
                             child.shutdown_gracefully(Duration::from_millis(800)).await;
                             return Ok(());
                         }
                         res = input_tx.send(event) => res.context("mirror input channel closed")?,
-                    }
-                    if closing {
-                        child.shutdown_gracefully(Duration::from_millis(800)).await;
-                        return Ok(());
                     }
                 }
             }
@@ -424,6 +466,20 @@ pub async fn run_plugin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_busy_matches_only_current_screen() {
+        let msg: Msg = serde_json::from_str(
+            r#"{"type":"screen_busy","session_id":41,"screen_id":0,"client_active":false}"#,
+        )
+        .unwrap();
+        assert!(map_plugin_command(msg.clone(), 40, 0).is_none());
+        assert!(map_plugin_command(msg.clone(), 41, 1).is_none());
+        assert!(matches!(
+            map_plugin_command(msg, 41, 0),
+            Some(MirrorInputEvent::ScreenBusy(false))
+        ));
+    }
 
     #[test]
     fn rejects_stale_plugin_input_and_maps_official_frame() {
@@ -449,6 +505,34 @@ mod tests {
             map_plugin_command(off, 41, 0),
             Some(MirrorInputEvent::OfficialInput(41, 0, _))
         ));
+    }
+
+    #[tokio::test]
+    async fn mirror_partial_input_survives_resize_interruption() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(listener.accept().await.unwrap().0);
+        let mut pending = Vec::new();
+        client.write_all(b"[17,").await.unwrap();
+        reader.fill_buf().await.unwrap();
+        tokio::select! {
+            biased;
+            _=read_buffered_line::<Vec<u32>>(&mut reader,&mut pending)=>panic!("incomplete line"),
+            _=std::future::ready(())=>{}
+        }
+        assert_eq!(pending, b"[17,");
+        client.write_all(b"23]\n[42]\n").await.unwrap();
+        for expected in [vec![17, 23], vec![42]] {
+            assert_eq!(
+                read_buffered_line::<Vec<u32>>(&mut reader, &mut pending)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert!(pending.is_empty());
+        }
     }
 
     #[tokio::test]

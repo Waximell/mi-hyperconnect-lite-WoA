@@ -91,6 +91,7 @@ pub enum DaemonEvent {
         listening_port: Option<u16>,
         advertising: bool,
     },
+    MirrorUnavailable(String),
     MirrorStateChanged {
         active: bool,
         device_name: Option<String>,
@@ -763,6 +764,19 @@ fn incoming_offer_declined_message(peer: &str) -> String {
     }
 }
 
+fn obsolete_lan_attempt(local: Ipv4Addr, active: &[Ipv4Addr]) -> bool {
+    !local.is_unspecified() && !active.is_empty() && !active.contains(&local)
+}
+
+// The discovery endpoint may predate a LAN/P2P route migration.
+fn session_route_ip(live: Ipv4Addr, discovered: Ipv4Addr) -> Ipv4Addr {
+    if live.is_unspecified() {
+        discovered
+    } else {
+        live
+    }
+}
+
 /// Produced in core (`session/actor/sdk.rs`); the daemon only annotates it
 /// at the status/error-text layer.
 const SDK_MEDIA_ASSOCIATION_TIMEOUT: &str = "SDK media association timed out";
@@ -802,9 +816,16 @@ fn append_inbound_timeout_hint(
         let base =
             append_high_speed_transfer_hint(err, high_speed_transfer, peer_is_default_gateway);
         if !base.contains("入站 UDP") {
-            return format!(
-                "{base}（可能为入站 UDP 未到达或密钥不匹配：请同时检查 Windows 防火墙入站规则、公用网络配置及代理 TUN）"
-            );
+            let detail = if err.contains("unexpected source IP") {
+                "入站 UDP 来源与会话不符，请检查多网卡、热点切换和代理路由"
+            } else if err.contains("UDP received, association incomplete") {
+                "已收到入站 UDP，但关联未完成，请重新连接并记录双方版本"
+            } else if err.contains("malformed UDP only") {
+                "入站 UDP 数据无法解析，请核对对端版本并在同一局域网重试"
+            } else {
+                "请检查入站 UDP 放行规则、网络配置和代理路由"
+            };
+            return format!("{base}（{detail}）");
         }
         return base;
     }
@@ -2063,6 +2084,9 @@ where
 
                 let (mut mdns_watcher, mut mdns_rx) = MdnsWatcher::start();
                 let mut lan_listener: Option<mi_core::transport::lan::LanListener> = None;
+                // Separate address changes from the 3 s maintenance sweep.
+                let mut interface_check = tokio::time::Instant::now()+Duration::from_millis(750);
+                let mut reconcile_after_direct = false;
                 let mut net_check_tick = tokio::time::interval(Duration::from_secs(3));
                 net_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut reconnect_tick = tokio::time::interval(Duration::from_secs(2));
@@ -2785,6 +2809,8 @@ where
                         Some(mdns_ev) = mdns_rx.recv() => {
                             match mdns_ev {
                                 MdnsEvent::Upsert(ep) => {
+                                    // A stopped browser can still have events queued for its old NIC.
+                                    if !mdns_watcher.local_ips().contains(&ep.local_ip) { continue; }
                                     if ep.ip.octets()[..3] == [192, 168, 49] {
                                         tracing::debug!(
                                             "ignoring temporary P2P subnet mDNS endpoint: {} ({}:{})",
@@ -2926,10 +2952,23 @@ where
                                     }
                                 }
                                 MdnsEvent::NetworkChanged(new_ips) => {
+                                    if new_ips.as_slice()!=mdns_watcher.local_ips(){continue;}
                                     let p2p_busy = mi_core::transport::p2p_win::is_p2p_busy();
                                     let has_direct = sessions.values().any(|p| {
                                         p.session.link_kind() == Some(mi_core::session::LinkKind::Direct)
                                     });
+                                    reconcile_after_direct = p2p_busy || has_direct;
+                                    // Old attempts can occupy all connection slots until timeout.
+                                    // Their late replies are rejected by the attempt-id guard.
+                                    if !new_ips.is_empty() && !p2p_busy {
+                                        active_connect_aborts.retain(|key,(_,ep,task)| {
+                                            if !obsolete_lan_attempt(ep.local_ip,&new_ips) { return true; }
+                                            task.abort();
+                                            connecting.remove(key);
+                                            connect_backoff.remove(key);
+                                            false
+                                        });
+                                    }
                                     if new_ips.is_empty() && !sessions.is_empty() {
                                         // Guard against transient empty interface snapshots (e.g. phone
                                         // personal-hotspot hiccups) killing live transfers mid-flight.
@@ -2954,11 +2993,15 @@ where
                                         // the UI "connected" with an empty sendable list until
                                         // the next mDNS rediscovery. Everything else is reset.
                                         devices_by_instance.retain(|_, ep| {
-                                            new_ips.contains(&ep.local_ip)
-                                                && find_live_session_key_for_endpoint(
-                                                    &sessions, ep,
-                                                )
-                                                .is_some()
+                                            let Some(peer) = find_live_session_key_for_endpoint(&sessions, ep)
+                                                .and_then(|key| sessions.get(&key)) else {
+                                                // A fresh browse reply may beat the network-change relay.
+                                                return new_ips.contains(&ep.local_ip);
+                                            };
+                                            let local = session_route_ip(peer.session.local_ip(), peer.endpoint.local_ip);
+                                            if !new_ips.contains(&local) {return false;}
+                                            ep.local_ip = local;
+                                            true
                                         });
                                         device_last_seen.retain(|instance, _| {
                                             devices_by_instance.contains_key(instance)
@@ -2968,15 +3011,14 @@ where
                                                 .values()
                                                 .map(|ep| (ep.ip, ep.port))
                                                 .collect();
-                                        connect_backoff
-                                            .retain(|key, _| retained_peers.contains(key));
+                                        connect_backoff.retain(|key, _| retained_peers.contains(key) && sessions.contains_key(key));
                                         broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
                                     }
                                     if !new_ips.is_empty() {
                                         let stale: Vec<PeerKey> = sessions
                                             .iter()
                                             .filter(|(_, p)| {
-                                                !new_ips.contains(&p.endpoint.local_ip)
+                                                !new_ips.contains(&session_route_ip(p.session.local_ip(), p.endpoint.local_ip))
                                                     && !p2p_busy
                                                     && p.session.link_kind() != Some(mi_core::session::LinkKind::Direct)
                                             })
@@ -3052,6 +3094,17 @@ where
                                 }
                             }
                         }
+                        _ = tokio::time::sleep_until(interface_check) => {
+                            let changed=mdns_watcher.sync_interfaces(false);
+                            let pending=mdns_watcher.pending_interface_change();
+                            interface_check=tokio::time::Instant::now()+Duration::from_millis(if pending {325} else {750});
+                            if !changed && !pending && reconcile_after_direct
+                                && !mi_core::transport::p2p_win::is_p2p_busy()
+                                && !sessions.values().any(|p|p.session.link_kind()==Some(mi_core::session::LinkKind::Direct)) {
+                                reconcile_after_direct=false;
+                                mdns_watcher.replay_interfaces();
+                            }
+                        }
                         _ = net_check_tick.tick() => {
                             if cb_watcher.is_finished() {
                                 tracing::error!("central clipboard watcher exited unexpectedly; restarting");
@@ -3109,8 +3162,7 @@ where
                                 }
                                 broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
                             }
-                            let changed = mdns_watcher.sync_interfaces(false);
-                            if !changed && service_running && devices_by_instance.is_empty() {
+                            if !mdns_watcher.pending_interface_change() && service_running && devices_by_instance.is_empty() {
                                 static EMPTY_COUNTER: AtomicU32 = AtomicU32::new(0);
                                 let n = EMPTY_COUNTER.fetch_add(1, Ordering::Relaxed);
                                 if n % 4 == 3 {
@@ -4541,6 +4593,21 @@ fn ready_mirror_module_paths() -> Option<(PathBuf, PathBuf)> {
     }
 }
 
+fn mirror_resize(
+    identity: (u64, u32),
+    previous: (u32, u32),
+    size: (u32, u32),
+) -> Option<mirror_adapter::HostEvent> {
+    (previous != size).then_some(mirror_adapter::HostEvent::ScreenResize {
+        session_id: identity.0,
+        screen_id: identity.1,
+        width: size.0,
+        height: size.1,
+        real_width: size.0,
+        real_height: size.1,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_mirror_session_loop<F>(
     mirror: mi_core::mirror::MirrorSession,
@@ -4563,7 +4630,8 @@ async fn run_mirror_session_loop<F>(
     let mut plugin_cancel: Option<tokio::sync::watch::Sender<bool>> = None;
     let mut host_events_tx: Option<tmpsc::Sender<mirror_adapter::HostEvent>> = None;
     let mut plugin_port_active: u16 = 0;
-    let (done_tx, mut done_rx) = tmpsc::channel::<u64>(4);
+    let mut plugin_identity = None;
+    let (done_tx, mut done_rx) = tmpsc::channel::<(u64, Option<String>)>(4);
     let mut generation: u64 = 0;
     let mut send_app_ready = false;
 
@@ -4582,8 +4650,9 @@ async fn run_mirror_session_loop<F>(
             } => {
                 break;
             }
-            Some(done_gen) = done_rx.recv() => {
+            Some((done_gen, reason)) = done_rx.recv() => {
                 if done_gen == generation {
+                    if let Some(msg) = reason { emit(DaemonEvent::MirrorUnavailable(msg)); }
                     break;
                 }
             }
@@ -4624,6 +4693,7 @@ async fn run_mirror_session_loop<F>(
                             .or(upd.height.filter(|v| *v > 0))
                             .unwrap_or(screen_size.1)
                             .min(8192);
+                        let previous_size = screen_size;
                         screen_size = (rw, rh);
                         if let Err(e) = mirror.ack_screen(sid, scid).await {
                             tracing::warn!("[mirror] ScreenAck failed: {e:#}");
@@ -4632,7 +4702,7 @@ async fn run_mirror_session_loop<F>(
                         if let Some(port) = upd.port
                             && port > 0
                             && port <= u32::from(u16::MAX)
-                            && (identity_changed || (port as u16) != plugin_port_active)
+                            && (plugin_identity != Some((sid, scid)) || (port as u16) != plugin_port_active)
                         {
                             if let Some(old_c) = plugin_cancel.take() {
                                 let _ = old_c.send(true);
@@ -4641,6 +4711,7 @@ async fn run_mirror_session_loop<F>(
                                 tracing::warn!("[mirror] audio focus sync: {e}");
                             }
                             plugin_port_active = port as u16;
+                            plugin_identity = Some((sid, scid));
                             let (p_tx, p_rx) = tokio::sync::watch::channel(false);
                             plugin_cancel = Some(p_tx);
                             let (he_tx, he_rx) = tmpsc::channel::<mirror_adapter::HostEvent>(16);
@@ -4673,6 +4744,7 @@ async fn run_mirror_session_loop<F>(
                                 "妙享桌面插件已启动：{device_name}（{rw}×{rh}）"
                             )));
                             tokio::spawn(async move {
+                                let mut reason = None;
                                 if let Err(err) = mirror_adapter::run_plugin(
                                     cfg_rtsp,
                                     launch,
@@ -4682,29 +4754,21 @@ async fn run_mirror_session_loop<F>(
                                 )
                                 .await
                                 {
+                                    reason = err.downcast_ref::<mirror_adapter::ScreenBusy>().map(ToString::to_string);
                                     tracing::warn!("[mirror-plugin] ended: {err:#}");
                                     emit_r(DaemonEvent::Log(format!(
                                         "妙享桌面插件已退出: {err:#}"
                                     )));
                                 }
-                                let _ = done_tx_r.send(current).await;
+                                let _ = done_tx_r.send((current, reason)).await;
                             });
-                        } else if let Some(tx) = &host_events_tx {
-                            let _ = tx
-                                .try_send(mirror_adapter::HostEvent::ScreenUpdate {
-                                    session_id: sid,
-                                    screen_id: scid,
-                                    device_name: device_name.clone(),
-                                    width: rw,
-                                    height: rh,
-                                    real_width: rw,
-                                    real_height: rh,
-                                    landscape: rw > rh,
-                                    app_name: String::new(),
-                                    package: String::new(),
-                                    volume: upd.volume.unwrap_or_default(),
-                                    supports_volume: upd.supports_volume.unwrap_or_default(),
-                                });
+                        } else if plugin_identity == Some((sid, scid))
+                            && let Some(tx) = &host_events_tx
+                            && let Some(resize) = mirror_resize((sid, scid), previous_size, screen_size)
+                            && tx.try_send(resize).is_err()
+                        {
+                            // Retry on the next update instead of losing the resize permanently.
+                            screen_size = previous_size;
                         }
                     }
                     mi_core::mirror::MirrorEvent::Closed(reason) => {
@@ -4743,7 +4807,7 @@ async fn run_mirror_session_loop<F>(
                     mirror_adapter::MirrorInputEvent::Volume(level) => {
                         let _ = mirror.set_volume(level).await;
                     }
-                    mirror_adapter::MirrorInputEvent::WindowClosed => break,
+                    mirror_adapter::MirrorInputEvent::ScreenBusy(_) | mirror_adapter::MirrorInputEvent::WindowClosed => break,
                 }
             }
             else => break,
@@ -5407,6 +5471,18 @@ enum LocalClipSnapshot {
     },
 }
 
+#[cfg(any(windows, test))]
+fn retry_delayed_image(state: &mut (u32, u8), seq: u32) -> bool {
+    if state.0 != seq {
+        *state = (seq, 0);
+    }
+    if state.1 >= 2 {
+        return false;
+    }
+    state.1 += 1;
+    true
+}
+
 /// Single centralized OS clipboard watcher broadcasting changes to every connected peer.
 async fn central_clipboard_watcher_loop<F>(
     cb_state: SharedClipboardState,
@@ -5422,6 +5498,8 @@ async fn central_clipboard_watcher_loop<F>(
     let poll_ms = 1400;
 
     let mut was_sync_enabled = lock_unpoisoned(&cfg).clipboard_sync_enabled;
+    #[cfg(windows)]
+    let mut delayed_image = (0u32, 0u8);
     let mut had_peers = false;
     let mut poll = tokio::time::interval(Duration::from_millis(poll_ms));
     loop {
@@ -5601,6 +5679,12 @@ async fn central_clipboard_watcher_loop<F>(
         #[cfg(windows)]
         {
             if matches!(snap, LocalClipSnapshot::Retry) {
+                continue;
+            }
+            if matches!(snap, LocalClipSnapshot::Empty)
+                && win_clip::has_image_format()
+                && retry_delayed_image(&mut delayed_image, cur_seq)
+            {
                 continue;
             }
             // Abort if an inbound clipboard write raced while reading the OS
@@ -6244,116 +6328,59 @@ mod win_clip {
     /// `CF_DIBV5`, `CF_DIB`, and single-image-file `CF_HDROP` formats (Issues #34/#35).
     pub(super) fn read_clipboard_image() -> WinClipImageRead {
         let png_fmt = fmt_png();
-        let has_png = is_available(png_fmt);
-        let has_dibv5 = is_available(CF_DIBV5);
-        let has_dib = is_available(CF_DIB);
-        let has_hdrop = is_available(CF_HDROP);
-        if !has_png && !has_dibv5 && !has_dib && !has_hdrop {
-            return WinClipImageRead::Empty;
-        }
-
-        // Copy raw bytes while holding the clipboard lock briefly, then decode outside the lock.
-        let (png_bytes, dib_bytes, hdrop_path) = {
-            // SAFETY: `OpenClipboard(0)` is paired with `ClipboardOpenGuard` drop.
+        // Each advertised format can be corrupt or delayed independently. Copy
+        // one at a time, release the clipboard before decoding, and never mix
+        // data from two different clipboard generations.
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        for format in [png_fmt, CF_DIBV5, CF_DIB, CF_HDROP] {
+            if format == 0 || !is_available(format) {
+                continue;
+            }
             if unsafe { OpenClipboard(0) } == 0 {
                 return WinClipImageRead::Retry;
             }
-            let _guard = ClipboardOpenGuard;
-            // SAFETY: `_guard` holds an active `OpenClipboard` lock.
-            unsafe {
-                let png = if has_png {
-                    copy_clipboard_hglobal(png_fmt)
-                } else {
-                    None
-                };
-                let dib = if png.is_none() {
-                    let v5 = if has_dibv5 {
-                        copy_clipboard_hglobal(CF_DIBV5)
-                    } else {
-                        None
-                    };
-                    v5.or_else(|| {
-                        if has_dib {
-                            copy_clipboard_hglobal(CF_DIB)
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    None
-                };
-                let hdrop = if png.is_none() && dib.is_none() && has_hdrop {
-                    single_hdrop_image_path()
-                } else {
-                    None
-                };
-                (png, dib, hdrop)
+            let guard = ClipboardOpenGuard;
+            if unsafe { GetClipboardSequenceNumber() } != seq {
+                return WinClipImageRead::Retry;
             }
-        };
-
-        if let Some(bytes) = png_bytes {
-            if let Some((width, height, raw)) = decode_image_bytes(&bytes, false) {
+            let decoded = if format == CF_HDROP {
+                let path = unsafe { single_hdrop_image_path() };
+                drop(guard);
+                path.and_then(|path| {
+                    let meta = std::fs::metadata(&path).ok()?;
+                    if !meta.is_file()
+                        || meta.len() == 0
+                        || meta.len() > MAX_WIN_CLIP_IMAGE_RAW_BYTES as u64
+                    {
+                        return None;
+                    }
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(path)
+                        .ok()?
+                        .take(MAX_WIN_CLIP_IMAGE_RAW_BYTES as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .ok()?;
+                    if bytes.len() > MAX_WIN_CLIP_IMAGE_RAW_BYTES {
+                        return None;
+                    }
+                    decode_image_bytes(&bytes, false)
+                })
+            } else {
+                let bytes = unsafe { copy_clipboard_hglobal(format) };
+                drop(guard);
+                bytes.and_then(|bytes| {
+                    if format == png_fmt {
+                        decode_image_bytes(&bytes, false)
+                    } else {
+                        super::wrap_dib_as_bmp(&bytes)
+                            .and_then(|bmp| decode_image_bytes(&bmp, true))
+                    }
+                })
+            };
+            if let Some((width, height, raw)) = decoded {
                 return WinClipImageRead::Image { width, height, raw };
             }
-            // PNG data existed but failed to decode; try CF_DIBV5 / CF_DIB / CF_HDROP fallback.
-            // SAFETY: `OpenClipboard(0)` is paired with `ClipboardOpenGuard` drop.
-            if (has_dibv5 || has_dib || has_hdrop) && unsafe { OpenClipboard(0) } != 0 {
-                let _guard = ClipboardOpenGuard;
-                // SAFETY: `_guard` holds an active `OpenClipboard` lock.
-                let (fb_dib, fb_hdrop) = unsafe {
-                    let v5 = if has_dibv5 {
-                        copy_clipboard_hglobal(CF_DIBV5)
-                    } else {
-                        None
-                    };
-                    let dib = v5.or_else(|| {
-                        if has_dib {
-                            copy_clipboard_hglobal(CF_DIB)
-                        } else {
-                            None
-                        }
-                    });
-                    let hdrop = if dib.is_none() && has_hdrop {
-                        single_hdrop_image_path()
-                    } else {
-                        None
-                    };
-                    (dib, hdrop)
-                };
-                drop(_guard);
-                if let Some(dib) = fb_dib
-                    && let Some(bmp) = super::wrap_dib_as_bmp(&dib)
-                    && let Some((width, height, raw)) = decode_image_bytes(&bmp, true)
-                {
-                    return WinClipImageRead::Image { width, height, raw };
-                }
-                if let Some(path) = fb_hdrop
-                    && let Ok(meta) = std::fs::metadata(&path)
-                    && meta.is_file()
-                    && meta.len() > 0
-                    && meta.len() <= MAX_WIN_CLIP_IMAGE_RAW_BYTES as u64
-                    && let Ok(bytes) = std::fs::read(&path)
-                    && let Some((width, height, raw)) = decode_image_bytes(&bytes, false)
-                {
-                    return WinClipImageRead::Image { width, height, raw };
-                }
-            }
-        }
-        if let Some(dib) = dib_bytes
-            && let Some(bmp) = super::wrap_dib_as_bmp(&dib)
-            && let Some((width, height, raw)) = decode_image_bytes(&bmp, true)
-        {
-            return WinClipImageRead::Image { width, height, raw };
-        }
-        if let Some(path) = hdrop_path
-            && let Ok(meta) = std::fs::metadata(&path)
-            && meta.is_file()
-            && meta.len() > 0
-            && meta.len() <= MAX_WIN_CLIP_IMAGE_RAW_BYTES as u64
-            && let Ok(bytes) = std::fs::read(&path)
-            && let Some((width, height, raw)) = decode_image_bytes(&bytes, false)
-        {
-            return WinClipImageRead::Image { width, height, raw };
         }
         WinClipImageRead::Empty
     }
@@ -6547,6 +6574,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mirror_home_is_not_a_second_create() {
+        let size = (1220, 2656);
+        assert!(mirror_resize((41, 0), size, size).is_none());
+        let rotation = mirror_resize((41, 0), size, (2656, 1220)).unwrap();
+        let json = serde_json::to_value(rotation).unwrap();
+        assert_eq!(json["type"], "screen_resize");
+        assert_eq!(json["real_width"], 2656);
+        assert!(json.get("port").is_none());
+    }
+
+    #[test]
     fn expand_send_paths_recursively_collects_regular_files() {
         let root = std::env::temp_dir().join(format!("mh-expand-{}", uuid::Uuid::new_v4()));
         let sub = root.join("sub");
@@ -6580,6 +6618,16 @@ mod tests {
         assert_eq!(image_hash(64, 64, &a), image_hash(64, 64, &b));
     }
 
+    #[test]
+    fn delayed_image_retries_are_bounded_per_copy() {
+        let mut state = (0, 0);
+        assert!(retry_delayed_image(&mut state, 41));
+        assert!(retry_delayed_image(&mut state, 41));
+        assert!(!retry_delayed_image(&mut state, 41));
+        assert!(retry_delayed_image(&mut state, 42));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn looks_like_single_image_path_matches_screenshot_temp_paths_only() {
         assert!(looks_like_single_image_path(
@@ -7357,6 +7405,30 @@ mod tests {
                 assert!(msg.contains("Linux"));
             }
         }
+    }
+
+    #[test]
+    fn network_switch_only_retires_attempts_on_departed_interfaces() {
+        let a = Ipv4Addr::new(192, 168, 5, 10);
+        let b = Ipv4Addr::new(192, 168, 8, 10);
+        assert!(obsolete_lan_attempt(a, &[b]));
+        assert!(!obsolete_lan_attempt(a, &[a, b]));
+        assert!(!obsolete_lan_attempt(a, &[]));
+        assert!(!obsolete_lan_attempt(Ipv4Addr::UNSPECIFIED, &[b]));
+    }
+
+    #[test]
+    fn live_route_wins_after_network_migration() {
+        let old = Ipv4Addr::new(192, 168, 1, 2);
+        let new = Ipv4Addr::new(192, 168, 5, 2);
+        assert_eq!(session_route_ip(new, old), new);
+        assert_eq!(session_route_ip(Ipv4Addr::UNSPECIFIED, old), old);
+        let hint = append_inbound_timeout_hint(
+            "SDK media association timed out (UDP received, association incomplete)",
+            true,
+            false,
+        );
+        assert!(hint.contains("已收到入站 UDP") && !hint.contains("防火墙"));
     }
 
     #[test]

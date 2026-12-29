@@ -891,11 +891,42 @@ impl ReceiveLanes {
             "[mishare receive] MiExpress TCP handshake sent: local={local}:{port} peers={allowed_peers:?} link={} lanes={LANES}",
             channel.link_kind()
         );
+        tokio::select! {
+            _ = context.cancelled() => bail!("file transfer task cancelled"),
+            reason = wait_channel_closed(&mut channel_events) => {
+                bail!("control channel closed while waiting for phone to connect MiExpress TCP channel: {reason}");
+            }
+            result = timeout(SETUP_TIMEOUT, Self::open(listener, allowed_peers.to_vec(), local_proxies.to_vec(), key, transfer_active)) => result.with_context(|| format!("timed out waiting for phone to connect MiExpress TCP channel (check Windows Firewall / proxy / AP isolation; peers={allowed_peers:?})"))?,
+        }
+    }
+
+    // The offer travels over the control channel. Do not block it on all
+    // eight data lanes: some peers connect additional lanes only after consent.
+    async fn open(
+        listener: TcpListener,
+        allowed_peers: Vec<Ipv4Addr>,
+        local_proxies: Vec<Ipv4Addr>,
+        key: [u8; 16],
+        transfer_active: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Self> {
         let (tx, chunks) = mpsc::channel(16);
+        let (ready, first) = tokio::sync::oneshot::channel();
         let mut readers = JoinSet::new();
-        let setup = async {
+        // Dropping ReceiveLanes aborts the supervisor and all nested readers.
+        readers.spawn(async move {
+            let mut ready = Some(ready);
+            let mut readers = JoinSet::new();
+            let deadline = Instant::now() + SETUP_TIMEOUT;
             while readers.len() < LANES.into() {
-                let (stream, remote) = listener.accept().await?;
+                let (stream,remote) = match tokio::time::timeout_at(deadline,listener.accept()).await {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        if let Some(tx)=ready.take(){let _=tx.send(Err(err.into()));}
+                        else {tracing::warn!("MiExpress additional lane accept failed: {err}");}
+                        break;
+                    }
+                    Err(_) => break,
+                };
                 let direct_peer = allowed_peers
                     .iter()
                     .any(|peer| IpAddr::V4(*peer) == remote.ip());
@@ -909,7 +940,8 @@ impl ReceiveLanes {
                     );
                     continue;
                 }
-                if readers.is_empty() {
+                if let Some(signal) = ready.take() {
+                    if signal.send(Ok::<_,anyhow::Error>(())).is_err() {return;}
                     if direct_peer {
                         tracing::info!(
                             "[mishare receive] MiExpress TCP first lane accepted: local={:?} remote={remote}",
@@ -932,16 +964,14 @@ impl ReceiveLanes {
                     }
                 });
             }
-            Ok::<_, std::io::Error>(())
-        };
-        tokio::select! {
-            _ = context.cancelled() => bail!("file transfer task cancelled"),
-            reason = wait_channel_closed(&mut channel_events) => {
-                bail!("control channel closed while waiting for phone to connect MiExpress TCP channel: {reason}");
-            }
-            result = timeout(SETUP_TIMEOUT, setup) => result.with_context(|| format!("timed out waiting for phone to connect MiExpress TCP channel (check Windows Firewall / proxy / AP isolation; peers={allowed_peers:?})"))??,
-        }
-        tracing::info!("[mishare receive] MiExpress TCP connected: lanes={LANES}");
+            drop(listener);
+            drop(tx);
+            drop(ready);
+            while readers.join_next().await.is_some() {}
+        });
+        first
+            .await
+            .context("timed out waiting for phone to connect MiExpress TCP channel")??;
         Ok(Self {
             chunks,
             _readers: readers,
@@ -1034,6 +1064,46 @@ async fn read_lane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_eligible_lane_unblocks_offer_and_drop_cancels_listen() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_active, rx) = tokio::sync::watch::channel(false);
+        let client = TcpStream::connect(addr).await.unwrap();
+        let lanes = timeout(
+            Duration::from_secs(2),
+            ReceiveLanes::open(listener, vec![Ipv4Addr::LOCALHOST], vec![], [0; 16], rx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        drop(lanes);
+        let mut buf = [0; 1];
+        let closed = timeout(Duration::from_secs(2), second.read(&mut buf))
+            .await
+            .unwrap();
+        assert!(matches!(closed, Ok(0) | Err(_)));
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn unexpected_lane_does_not_unblock_offer() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (_active, rx) = tokio::sync::watch::channel(false);
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            timeout(
+                Duration::from_millis(100),
+                ReceiveLanes::open(listener, vec![], vec![], [0; 16], rx)
+            )
+            .await
+            .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn finalize_received_file_deduplicates_without_overwriting() {

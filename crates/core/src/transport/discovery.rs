@@ -1026,7 +1026,7 @@ impl WatcherLimiter {
 /// (`[IP] -> [] -> [IP]` during Wi-Fi power-save/roaming or proxy toggles) do not
 /// trigger redundant `stop_all()` + `NetworkChanged` storms (BUG-3).
 const EMPTY_INTERFACE_DEBOUNCE: Duration = Duration::from_secs(2);
-const INTERFACE_CHANGE_DEBOUNCE: Duration = Duration::from_secs(1);
+const INTERFACE_CHANGE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
 struct InterfaceDebounce {
@@ -1123,6 +1123,18 @@ impl MdnsWatcher {
         };
         watcher.sync_interfaces(true);
         (watcher, rx)
+    }
+
+    pub fn pending_interface_change(&self) -> bool {
+        self.iface_debounce.pending.is_some()
+    }
+
+    /// Reconcile LAN peers after a protected Wi-Fi Direct migration without
+    /// restarting mDNS or discarding the current discovery cache.
+    pub fn replay_interfaces(&mut self) {
+        self.net_seq = self.net_seq.wrapping_add(1).max(1);
+        self.net_tx
+            .send_replace((self.net_seq, self.local_ips.clone()));
     }
 
     pub fn local_ips(&self) -> &[Ipv4Addr] {
@@ -1282,11 +1294,12 @@ impl MdnsWatcher {
     /// a dead daemon needs rebinding, or `force` is true.
     /// Returns `true` when interfaces changed or a rebuild happened.
     pub fn sync_interfaces(&mut self, force: bool) -> bool {
-        let mut next_ips: Vec<Ipv4Addr> = interfaces()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|i| i.address)
-            .collect();
+        // Enumeration failure is not evidence that all routes disappeared.
+        let Ok(snapshot) = interfaces() else {
+            self.iface_debounce.pending = None;
+            return false;
+        };
+        let mut next_ips: Vec<Ipv4Addr> = snapshot.into_iter().map(|i| i.address).collect();
         next_ips.sort();
         next_ips.dedup();
         if !self.iface_debounce.evaluate(
@@ -2276,10 +2289,10 @@ mod tests {
         assert!(!deb.evaluate(&ip_a, &empty, t0 + Duration::from_millis(200), false, false));
         assert!(!deb.evaluate(&ip_a, &ip_a, t0 + Duration::from_millis(250), false, false));
 
-        // Stable IP change: [IP_A] -> [IP_B] triggers once after INTERFACE_CHANGE_DEBOUNCE (1s).
+        // Stable IP change: [IP_A] -> [IP_B] triggers once after INTERFACE_CHANGE_DEBOUNCE.
         let t1 = t0 + Duration::from_secs(1);
         assert!(!deb.evaluate(&ip_a, &ip_b, t1, false, false));
-        assert!(!deb.evaluate(&ip_a, &ip_b, t1 + Duration::from_millis(500), false, false));
+        assert!(!deb.evaluate(&ip_a, &ip_b, t1 + Duration::from_millis(299), false, false));
         assert!(deb.evaluate(&ip_a, &ip_b, t1 + INTERFACE_CHANGE_DEBOUNCE, false, false));
 
         // Stable drop to empty: requires EMPTY_INTERFACE_DEBOUNCE (2s).

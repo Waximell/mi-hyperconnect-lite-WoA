@@ -216,6 +216,7 @@ pub struct MiApp {
     lan_pc_advertising: bool,
     mirror_active: bool,
     mirror_device_name: Option<String>,
+    mirror_problem: Option<String>,
     devices: Vec<DeviceEndpoint>,
     connected_peers: Vec<(std::net::Ipv4Addr, u16)>,
     send_queue: Vec<PathBuf>,
@@ -292,6 +293,8 @@ pub struct MiApp {
     module_op_rx: Option<std::sync::mpsc::Receiver<ModuleOpEvent>>,
     module_extract_busy: bool,
     module_extract_status: Option<String>,
+    module_auto_rx: Option<std::sync::mpsc::Receiver<ModuleOpEvent>>,
+    module_auto_checked: Option<(String, std::time::Instant)>,
     module_update_checking: bool,
     module_update_available: Option<mi_core::modules::ModuleReleaseInfo>,
     module_remove_runtime_on_uninstall: bool,
@@ -501,6 +504,7 @@ impl MiApp {
             lan_pc_advertising: false,
             mirror_active: false,
             mirror_device_name: None,
+            mirror_problem: None,
             devices,
             connected_peers,
             send_queue: initial_send_files,
@@ -579,6 +583,8 @@ impl MiApp {
             module_op_rx: None,
             module_extract_busy: false,
             module_extract_status: None,
+            module_auto_rx: None,
+            module_auto_checked: None,
             module_update_checking: false,
             module_update_available: None,
             module_remove_runtime_on_uninstall: false,
@@ -953,10 +959,14 @@ impl MiApp {
                     self.lan_pc_listening_port = listening_port;
                     self.lan_pc_advertising = advertising;
                 }
+                DaemonEvent::MirrorUnavailable(msg) => self.mirror_problem = Some(msg),
                 DaemonEvent::MirrorStateChanged {
                     active,
                     device_name,
                 } => {
+                    if active {
+                        self.mirror_problem = None;
+                    }
                     self.mirror_active = active;
                     self.mirror_device_name = device_name;
                 }
@@ -2723,7 +2733,7 @@ impl MiApp {
         let total = release_override
             .as_ref()
             .map(|r| r.size_bytes)
-            .or_else(|| mi_core::modules::find_module(id).map(|m| m.size_bytes))
+            .or_else(|| mi_core::modules::find_module(id).map(|m| m.install_size()))
             .unwrap_or(0);
         self.module_op_id = Some(id);
         self.module_op_progress = Some(mi_core::modules::ModuleDownloadProgress {
@@ -2786,15 +2796,78 @@ impl MiApp {
         }
     }
 
-    fn start_module_update_check(&mut self, ctx: &egui::Context, id: &'static str) {
+    fn check_installed_mirror(&mut self, ctx: &egui::Context) {
+        use mi_core::modules::{MODULE_ID_MIRROR, ModuleStatus};
+        if self.preview_mode {
+            return;
+        }
+        let version = match self.cached_module_state(MODULE_ID_MIRROR) {
+            ModuleStatus::Ready { version, .. }
+            | ModuleStatus::NeedsOfficialDeps { version, .. }
+            | ModuleStatus::Incompatible { version, .. } => version,
+            ModuleStatus::NotInstalled => {
+                self.module_auto_checked = None;
+                self.module_auto_rx = None;
+                self.module_update_available = None;
+                return;
+            }
+        };
+        if self
+            .module_auto_checked
+            .as_ref()
+            .is_some_and(|(v, _)| v != &version)
+        {
+            self.module_auto_rx = None;
+            self.module_update_available = None;
+            self.module_auto_checked = None;
+        }
+        if self.module_op_rx.is_some() {
+            return;
+        }
+        if let Some(rx) = &self.module_auto_rx {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Ok(ModuleOpEvent::UpdateChecked {
+                    result: Ok(status), ..
+                }) => {
+                    self.module_update_available = match status {
+                        mi_core::modules::ModuleUpdateCheck::UpdateAvailable(info) => Some(info),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+            self.module_auto_rx = None;
+        }
+        if self
+            .module_auto_checked
+            .as_ref()
+            .is_none_or(|(_, at)| at.elapsed().as_secs() >= 3600)
+        {
+            self.module_auto_checked = Some((version, std::time::Instant::now()));
+            self.start_module_update_check(ctx, MODULE_ID_MIRROR, true);
+        }
+    }
+
+    fn start_module_update_check(
+        &mut self,
+        ctx: &egui::Context,
+        id: &'static str,
+        automatic: bool,
+    ) {
         if self.module_update_checking || self.module_op_id.is_some() {
             return;
         }
         let source = self.config.update_source;
         let (tx, rx) = std::sync::mpsc::channel();
-        self.module_update_checking = true;
-        self.module_op_rx = Some(rx);
-        self.module_status_banner = None;
+        if automatic {
+            self.module_auto_rx = Some(rx);
+        } else {
+            self.module_auto_rx = None;
+            self.module_update_checking = true;
+            self.module_op_rx = Some(rx);
+            self.module_status_banner = None;
+        }
         let ctx_wake = ctx.clone();
         if std::thread::Builder::new()
             .name(format!("mi-mod-chk-{id}"))
@@ -2813,6 +2886,10 @@ impl MiApp {
             })
             .is_err()
         {
+            if automatic {
+                self.module_auto_rx = None;
+                return;
+            }
             self.module_update_checking = false;
             self.module_op_rx = None;
             self.module_status_banner = Some((false, "启动更新检查线程失败".into()));
@@ -3111,22 +3188,15 @@ self.start_official_extract(
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::symmetric(12, 8));
             frame.show(ui, |ui| {
-                ui.set_width((width - 24.0).max(180.0));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("● 正在投屏：{name}（切换设备前请先结束）"))
-                            .size(12.0)
-                            .color(GREEN_TEXT),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if soft_button(ui, "结束投屏", Vec2::new(78.0, 26.0)).clicked()
-                            && let Some(d) = &self.daemon
-                        {
-                            let _ = d.tx.try_send(DaemonCommand::StopMirror);
-                        }
-                    });
-                });
+                ui.set_width((width - 26.0).max(180.0));
+                if mirror_status_row(ui, name).clicked()
+                    && let Some(d) = &self.daemon
+                {
+                    let _ = d.tx.try_send(DaemonCommand::StopMirror);
+                }
             });
+        } else if let Some(msg) = &self.mirror_problem {
+            ui.label(RichText::new(msg).size(12.0).color(AMBER));
         } else {
             ui.label(
                 RichText::new("未连接设备请先点「连接」，连接后点击「开始投屏」。")
@@ -3142,7 +3212,6 @@ self.start_official_extract(
                     .size(12.0)
                     .color(TEXT_MUTED),
             );
-            return;
         }
 
         egui::ScrollArea::vertical()
@@ -3203,6 +3272,68 @@ self.start_official_extract(
                     }
                     ui.add_space(6.0);
                 }
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width().min(width - 30.0)).max(160.0));
+                        ui.label(
+                            RichText::new("鼠标快捷操作")
+                                .strong()
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("先激活投屏窗口，再将鼠标移到手机画面内。")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        let old = self.config.mirror_mouse;
+                        let actions = ["回到主屏幕", "返回上一级", "最近任务", "不映射"];
+                        egui::Grid::new("mirror_mouse_help")
+                            .num_columns(2)
+                            .spacing([18.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("左键");
+                                ui.label("点击、长按或拖动");
+                                ui.end_row();
+                                for (idx, key) in ["右键", "中键（按下滚轮）", "侧键 1", "侧键 2"]
+                                    .iter()
+                                    .enumerate()
+                                {
+                                    ui.label(*key);
+                                    let code = &mut self.config.mirror_mouse[idx];
+                                    egui::ComboBox::from_id_salt(("mouse_map", idx))
+                                        .selected_text(
+                                            actions.get(*code as usize).copied().unwrap_or("默认"),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for (n, label) in actions.iter().enumerate() {
+                                                ui.selectable_value(code, n as u8, *label);
+                                            }
+                                        });
+                                    ui.end_row();
+                                }
+                            });
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("恢复默认").clicked() {
+                                self.config.mirror_mouse = [1, 0, 2, 2];
+                            }
+                            ui.label(
+                                RichText::new("需模块 v1.0.1 或更高版本，下次投屏生效。")
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                        if old != self.config.mirror_mouse {
+                            self.save_config(ctx);
+                        }
+                    });
             });
     }
 
@@ -3212,6 +3343,7 @@ self.start_official_extract(
             return;
         }
         self.refresh_module_states(false);
+        self.check_installed_mirror(ctx);
         ui.add_space(8.0);
         let mut dirty = false;
         let mut need_refresh_mods = false;
@@ -3318,7 +3450,7 @@ self.start_official_extract(
                                                 ..
                                             } => (format!("v{version} · 不兼容"), RED),
                                             mi_core::modules::ModuleStatus::NotInstalled => {
-                                                let kb = spec.size_bytes as f64 / 1024.0;
+                                                let kb = spec.install_size() as f64 / 1024.0;
                                                 let size_str = if kb >= 1024.0 {
                                                     format!("{:.2} MB", kb / 1024.0)
                                                 } else {
@@ -3337,7 +3469,7 @@ self.start_official_extract(
                             ui.add_space(2.0);
                             ui.label(RichText::new(spec.summary).size(10.8).color(TEXT_SECONDARY));
                             if matches!(state, mi_core::modules::ModuleStatus::NotInstalled) {
-                                let size=spec.size_bytes as f64/1024.0;
+                                let size=spec.install_size() as f64/1024.0;
                                 let route=if mi_core::modules::bundled_archive(spec).is_some(){"已内置模块包"}else{"需联网下载或导入 ZIP"};
                                 ui.label(RichText::new(format!("v{}  ·  {size:.0} KiB  ·  {route}",spec.version)).size(11.0).color(BLUE_LINK));
                             }
@@ -3454,7 +3586,7 @@ self.start_official_extract(
                                                     )
                                                     .clicked()
                                                 {
-                                                    self.start_module_update_check(ctx, spec.id);
+                                                    self.start_module_update_check(ctx, spec.id, false);
                                                 }
                                             }
 
@@ -7056,6 +7188,36 @@ fn primary_button(ui: &mut egui::Ui, label: &str, width: f32, height: f32) -> eg
     resp
 }
 
+fn mirror_status_row(ui: &mut egui::Ui, name: &str) -> egui::Response {
+    let button = Vec2::new(78.0, 26.0);
+    let width = ui.available_width();
+    let text_width = (width - button.x - 10.0).max(1.0);
+    let title = ui.painter().layout(
+        format!("● 正在投屏：{name}"),
+        FontId::proportional(12.0),
+        GREEN_TEXT,
+        text_width,
+    );
+    let hint = ui.painter().layout(
+        "切换设备前，请先结束当前投屏".into(),
+        FontId::proportional(11.0),
+        TEXT_SECONDARY,
+        text_width,
+    );
+    let height = title.size().y + 3.0 + hint.size().y;
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, height.max(button.y)), Sense::hover());
+    let text = Rect::from_min_size(row.min, Vec2::new(text_width, row.height()));
+    let painter = ui.painter().with_clip_rect(text.intersect(ui.clip_rect()));
+    let second = row.min + Vec2::new(0.0, title.size().y + 3.0);
+    painter.galley(row.min, title, GREEN_TEXT);
+    painter.galley(second, hint, TEXT_SECONDARY);
+    let rect = Rect::from_center_size(
+        Pos2::new(row.right() - button.x / 2.0, row.center().y),
+        button,
+    );
+    paint_soft_button(ui, rect, "结束投屏", "stop_active_mirror")
+}
+
 fn soft_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -7971,6 +8133,34 @@ fn resolve_device_name_ime_state(was_composing: bool, events: &[egui::Event]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_mirror_row_reserves_button_and_wraps() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for width in [226.0, 380.0, 480.0] {
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        let left = ui.cursor().left();
+                        let y = ui.cursor().top();
+                        let short = mirror_status_row(ui, "今川金的Xiaomi 17 Pro");
+                        let next = ui.cursor().top();
+                        let long = ui
+                            .push_id("long", |ui| {
+                                mirror_status_row(ui, &"Xiaomi 17 Pro ".repeat(12))
+                            })
+                            .inner;
+                        assert!(ui.cursor().top() - next > next - y);
+                        for button in [short, long] {
+                            assert!((button.rect.right() - left - width).abs() < 1.0);
+                            assert!(button.rect.width() >= 77.0);
+                        }
+                    });
+                }
+            });
+        });
+    }
 
     fn sample_send_transfer(failed: bool) -> TransferSnapshot {
         TransferSnapshot {

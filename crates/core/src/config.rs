@@ -81,6 +81,8 @@ pub struct AppConfig {
     pub tray_open_mode: TrayOpenMode,
     pub update_source: UpdateSource,
     pub high_speed_transfer: bool,
+    /// Right, middle, X1, X2. Values: home, back, recents, disabled.
+    pub mirror_mouse: [u8; 4],
     pub send_success_count: u32,
     pub star_prompt_dismissed: bool,
     pub clipboard_sync_enabled: bool,
@@ -170,6 +172,7 @@ impl Default for AppConfig {
             tray_open_mode: TrayOpenMode::DoubleClick,
             update_source: UpdateSource::GitHub,
             high_speed_transfer: false,
+            mirror_mouse: [1, 0, 2, 2],
             send_success_count: 0,
             star_prompt_dismissed: false,
             clipboard_sync_enabled: true,

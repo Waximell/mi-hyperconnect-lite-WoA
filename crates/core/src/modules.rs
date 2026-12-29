@@ -84,16 +84,16 @@ pub const BUILTIN_MODULES: &[ModuleSpec] = &[ModuleSpec {
     id: MODULE_ID_MIRROR,
     name: "妙享桌面模块 (mi-mirror)",
     summary: "独立进程投屏与底部导航栏模块（不含小米官方二进制，安装后从本地官方安装包自动提取校验）",
-    version: "1.0.0",
+    version: "1.0.1",
     api_version: MIRROR_API_VERSION,
     min_host_version: "2.6.0",
     release_tag_prefix: "mi-mirror-v",
-    release_tag: "mi-mirror-v1.0.0",
+    release_tag: "mi-mirror-v1.0.1",
     asset_name: "mi-mirror-win64.zip",
     checksums_asset: "mi-mirror-SHA256SUMS.txt",
-    download_url: "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.0/mi-mirror-win64.zip",
-    sha256: "cc866909c9d8cedc198d65bf8086f3fab48faf4bffb7929b89187240544565ac",
-    size_bytes: 510_279,
+    download_url: "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.1/mi-mirror-win64.zip",
+    sha256: "784fca53ba52b2de4e602569dee5a63a691f82ee4b7cd2a467845dc7b41fb9dc",
+    size_bytes: 511704,
     entry_file: "mi-mirror.exe",
     extractor_file: Some("mi-mirror-extract.exe"),
     runtime_dir_name: Some("mi-mirror-runtime"),
@@ -571,6 +571,37 @@ fn build_http_client(read_timeout: Duration) -> Result<Client> {
         .context("build module HTTP client")
 }
 
+fn stable_module_version(
+    tag: &str,
+    prefix: &str,
+    draft: bool,
+    prerelease: bool,
+) -> Option<(u64, u64, u64)> {
+    let version = tag.strip_prefix(prefix)?;
+    if draft || prerelease || version.split('+').next()?.contains('-') {
+        return None;
+    }
+    parse_semver(version)
+}
+
+fn bundled_upgrade(spec: &'static ModuleSpec, current: &str) -> Option<ModuleReleaseInfo> {
+    if parse_semver(current)? >= parse_semver(spec.version)? {
+        return None;
+    }
+    let data = bundled_archive(spec)?;
+    verify_archive(data, spec.sha256).ok()?;
+    Some(ModuleReleaseInfo {
+        module_id: spec.id,
+        tag: spec.release_tag.into(),
+        version: spec.version.into(),
+        asset_name: spec.asset_name.into(),
+        download_url: spec.download_url.into(),
+        sha256: spec.sha256.into(),
+        size_bytes: data.len() as u64,
+        notes: "随主程序提供，可离线升级".into(),
+    })
+}
+
 /// Checks GitHub Releases for a newer version of `id` matching `spec.release_tag_prefix`.
 /// Always fetches `SHA256SUMS` from direct GitHub (never trusting mirror checksums alone).
 pub async fn check_module_update(id: &str, _source: UpdateSource) -> Result<ModuleUpdateCheck> {
@@ -581,6 +612,9 @@ pub async fn check_module_update(id: &str, _source: UpdateSource) -> Result<Modu
         | ModuleStatus::Incompatible { version, .. } => version,
         ModuleStatus::NotInstalled => spec.version.to_owned(),
     };
+    if let Some(info) = bundled_upgrade(spec, &current) {
+        return Ok(ModuleUpdateCheck::UpdateAvailable(info));
+    }
     let current_sv = parse_semver(&current).unwrap_or((0, 0, 0));
 
     #[derive(Deserialize)]
@@ -590,6 +624,8 @@ pub async fn check_module_update(id: &str, _source: UpdateSource) -> Result<Modu
         body: Option<String>,
         #[serde(default)]
         draft: bool,
+        #[serde(default)]
+        prerelease: bool,
         #[serde(default)]
         assets: Vec<AssetDto>,
     }
@@ -627,13 +663,12 @@ pub async fn check_module_update(id: &str, _source: UpdateSource) -> Result<Modu
     }
     let mut best: Option<Candidate> = None;
     for rel in releases {
-        if rel.draft {
-            continue;
-        }
-        let Some(ver_str) = rel.tag_name.strip_prefix(spec.release_tag_prefix) else {
-            continue;
-        };
-        let Some(sv) = parse_semver(ver_str) else {
+        let Some(sv) = stable_module_version(
+            &rel.tag_name,
+            spec.release_tag_prefix,
+            rel.draft,
+            rel.prerelease,
+        ) else {
             continue;
         };
         if sv <= current_sv {
@@ -764,6 +799,12 @@ where
     .await
 }
 
+impl ModuleSpec {
+    pub fn install_size(&self) -> u64 {
+        bundled_archive(self).map_or(self.size_bytes, |bytes| bytes.len() as u64)
+    }
+}
+
 /// Only the Windows x64 module is embedded. Updates still use the release URL.
 pub fn bundled_archive(spec: &ModuleSpec) -> Option<&'static [u8]> {
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
@@ -852,7 +893,7 @@ async fn acquire_archive(
         && digest.eq_ignore_ascii_case(spec.sha256)
         && let Some(data) = bundled_archive(spec)
     {
-        match verify_archive(data, digest) {
+        match verify_archive(data, spec.sha256) {
             Ok(()) => {
                 let n = data.len() as u64;
                 progress(ModuleDownloadProgress {
@@ -930,7 +971,7 @@ where
         )
         .await?;
         ensure!(!cancel.load(Ordering::Acquire), "已取消下载");
-        let actual_sha = expected_sha256.to_ascii_lowercase();
+        let actual_sha = hex::encode(Sha256::digest(&data));
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1375,6 +1416,16 @@ mod tests {
     }
 
     #[test]
+    fn module_notice_only_recommends_stable_releases() {
+        let check = |tag: &str, draft, pre| stable_module_version(tag, "mi-mirror-v", draft, pre);
+        assert_eq!(check("mi-mirror-v1.2.0", false, false), Some((1, 2, 0)));
+        assert_eq!(check("mi-mirror-v1.2.0", false, true), None);
+        assert_eq!(check("mi-mirror-v1.2.0", true, false), None);
+        assert_eq!(check("mi-mirror-v1.2.0-rc1", false, false), None);
+        assert_eq!(check("other-v1.2.0", false, false), None);
+    }
+
+    #[test]
     fn semver_and_manifest_compatibility_checks() {
         let mut m = ModuleManifest {
             schema_version: 1,
@@ -1488,6 +1539,10 @@ mod archive_tests {
         let spec = &BUILTIN_MODULES[0];
         let data = bundled_archive(spec).unwrap();
         assert_eq!(data.len() as u64, spec.size_bytes);
+        let upgrade = bundled_upgrade(spec, "1.0.0").unwrap();
+        assert_eq!(upgrade.version, spec.version);
+        assert!(bundled_upgrade(spec, spec.version).is_none());
+        assert!(bundled_upgrade(spec, "99.0.0").is_none());
         verify_archive(data, spec.sha256).unwrap();
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir_all(&root).unwrap();
@@ -1496,6 +1551,10 @@ mod archive_tests {
         let installed =
             install_local_zip_into(spec, &path, &root, env!("CARGO_PKG_VERSION")).unwrap();
         assert!(installed.is_file());
+        let manifest: ModuleManifest =
+            serde_json::from_slice(&fs::read(root.join(spec.id).join(MANIFEST_FILE_NAME)).unwrap())
+                .unwrap();
+        assert_eq!(manifest.version, spec.version);
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -113,6 +113,15 @@ pub enum HostEvent {
         volume: i32,
         supports_volume: bool,
     },
+    // Older bridges ignore this event instead of recreating an active screen.
+    ScreenResize {
+        session_id: u64,
+        screen_id: u32,
+        width: u32,
+        height: u32,
+        real_width: u32,
+        real_height: u32,
+    },
     MediaEndpoint {
         session_id: u64,
         screen_id: u32,
@@ -157,6 +166,11 @@ pub enum PluginCommand {
         screen_id: u32,
         width: u32,
         height: u32,
+    },
+    ScreenBusy {
+        session_id: u64,
+        screen_id: u32,
+        client_active: bool,
     },
     RequestDesktop,
     LaunchApp {

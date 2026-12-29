@@ -1,7 +1,5 @@
-//! Embed the application icon (GNU) and the PerMonitorV2 DPI manifest
-//! (MSVC + GNU) into the Windows binary. No new build dependencies:
-//! MSVC uses linker manifest embedding, GNU uses `windres`.
-
+//! Embed the Windows icon with rc.exe (MSVC) or windres (GNU).
+//! MSVC merges the DPI manifest separately through link.exe.
 use std::path::{Path, PathBuf};
 
 fn asset_path(name: &str) -> PathBuf {
@@ -91,6 +89,30 @@ fn main() {
 
     match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
         Ok("msvc") => {
+            let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let script = out.join("app_icon.rc");
+            let resource = out.join("app_icon.res");
+            let ico = asset_path("app.ico");
+            // Resolve the ICO relative to the working directory for non-ASCII checkout paths.
+            std::fs::write(&script, "1 ICON \"app.ico\"\n").expect("write icon script");
+            let target = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+            let compiler = find_msvc_tools::find_windows_sdk(&target)
+                .and_then(|sdk| {
+                    sdk.path()
+                        .map(|dir| dir.join("rc.exe"))
+                        .find(|p| p.is_file())
+                })
+                .unwrap_or_else(|| PathBuf::from("rc.exe"));
+            let status = std::process::Command::new(compiler)
+                .current_dir(ico.parent().unwrap())
+                .arg("/nologo")
+                .arg("/fo")
+                .arg(&resource)
+                .arg(&script)
+                .status()
+                .expect("Windows SDK rc.exe required for the Explorer icon");
+            assert!(status.success(), "icon resource compilation failed");
+            println!("cargo:rustc-link-arg={}", resource.display());
             if has_manifest {
                 // link.exe merges this into the generated manifest.
                 println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
