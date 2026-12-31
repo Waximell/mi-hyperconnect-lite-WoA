@@ -1,3 +1,7 @@
+# 本仓库使命正式完结，上游已支持 WoA，喜欢 mi-hyperconnect-lite 请选择 https://github.com/Aurum807/mi-hyperconnect-lite
+
+
+
 <p align="center">
   <img src="docs/images/logo.svg" width="96" alt="Mi HyperConnect Lite">
 </p>
